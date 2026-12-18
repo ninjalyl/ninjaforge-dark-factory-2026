@@ -1,11 +1,15 @@
-"""The Stage 2 starting policy (§14 with ecosystems, slot sharing, freezes and yanks).
+"""The Stage 3 starting policy: §14 with ecosystems, shared slots, freezes, yanks and
+requirements (rule 3, third sentence), with the "walk again" and fewest-upgrade-set steps.
 
 make_plan(day, slots, fleet) -> [{"deployment_id", "package": (eco, name), "version": key}]
 `fleet["releases"]` already excludes yanked releases. Pure and deterministic.
+Requirement logic comes from depsolve.py (`allowed`, `closing_set`).
 """
 from __future__ import annotations
 
 from bisect import bisect_right
+
+import depsolve
 
 
 def in_any(v, ranges):
@@ -36,6 +40,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list:
     deps = fleet["deployments"]
     releases = fleet["releases"]
     advs = fleet["advisories"]
+    requires = fleet.get("requires", {})
     wd = day % 7
     cands = []
     for exp in fleet["exposures"]:
@@ -53,22 +58,82 @@ def make_plan(day: int, slots: int, fleet: dict) -> list:
         if not closing:
             continue
         cands.append((-weight(dep["criticality"], adv, exp, day), did, exp["advisory_id"],
-                      pk, closing))
+                      pk, closing, adv["ranges"]))
     cands.sort(key=lambda c: (c[0], c[1], c[2]))
+
     out = []
-    used = set()
-    shared = set()
-    nslots = 0
-    for _, did, _aid, pk, closing in cands:
-        if (did, pk) in used:
+    planned = {}            # did -> {Package: key}
+    paid = set()            # (Package, key) of non-plain upgrades in the plan
+    state = {"nslots": 0}
+    dep_ver = {}            # did -> number of upgrades added
+    pk_ver = {}             # Package -> number of shared versions paid
+    walk_fail = {}          # index -> (dep_ver, pk_ver, nslots) when it last failed
+    set_fail = {}
+
+    def cost(pk, v):
+        if pk[0] == "plain":
+            return 1
+        return 0 if (pk, v) in paid else 1
+
+    def add(did, pk, v):
+        c = cost(pk, v)
+        planned.setdefault(did, {})[pk] = v
+        if pk[0] != "plain" and (pk, v) not in paid:
+            paid.add((pk, v))
+            pk_ver[pk] = pk_ver.get(pk, 0) + 1
+        state["nslots"] += c
+        dep_ver[did] = dep_ver.get(did, 0) + 1
+        out.append({"deployment_id": did, "package": pk, "version": v})
+
+    def stamp(did, pk):
+        # Anything that could turn a failure into a success: more upgrades on the deployment
+        # or a newly paid shared version of the package. Fewer free slots only hurt.
+        return (dep_ver.get(did, 0), pk_ver.get(pk, 0))
+
+    def walk():
+        added = False
+        for i, (_, did, _aid, pk, closing, _r) in enumerate(cands):
+            mine = planned.get(did, {})
+            if pk in mine:
+                continue
+            st = stamp(did, pk)
+            if walk_fail.get(i) == st:
+                continue
+            running = deps[did]["packages"]
+            done = False
+            for v in closing:
+                if state["nslots"] + cost(pk, v) > slots:
+                    continue
+                trial = dict(mine)
+                trial[pk] = v
+                if depsolve.allowed(running, requires, trial):
+                    add(did, pk, v)
+                    added = True
+                    done = True
+                    break
+            if not done:
+                walk_fail[i] = stamp(did, pk)
+        return added
+
+    while True:
+        if walk():
             continue
-        for v in closing:
-            need = 1 if pk[0] == "plain" or (pk, v) not in shared else 0
-            if nslots + need <= slots:
-                used.add((did, pk))
-                if pk[0] != "plain":
-                    shared.add((pk, v))
-                nslots += need
-                out.append({"deployment_id": did, "package": pk, "version": v})
+        found = False
+        for i, (_, did, _aid, pk, _closing, ranges) in enumerate(cands):
+            mine = planned.get(did, {})
+            if pk in mine:
+                continue
+            st = (dep_ver.get(did, 0), len(paid))
+            if set_fail.get(i) == st:
+                continue
+            s = depsolve.closing_set(deps[did]["packages"], releases, requires, ranges, pk,
+                                     dict(mine), set(paid), slots - state["nslots"])
+            if s:
+                for p in sorted(s):
+                    add(did, p, s[p])
+                found = True
                 break
+            set_fail[i] = st
+        if not found:
+            break
     return out
