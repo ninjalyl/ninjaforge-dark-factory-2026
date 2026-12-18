@@ -100,7 +100,8 @@ def main() -> int:
             "print(f'[runner] /health failed within 60s (last={last})', file=sys.stderr)\n"
             "sys.exit(1)\n"
         )
-        pytest_args = ["pytest", "-v", "-s", "--tb=short", "/checks/test_stage1_blackbox.py"]
+        pytest_args = ["pytest", "-v", "-s", "--tb=short", "-o", "cache_dir=/tmp/pytest_cache",
+                       "/checks/test_stage1_blackbox.py"]
         if args.pytest_k:
             pytest_args += ["-k", args.pytest_k]
         pytest_cmd = (

@@ -253,10 +253,12 @@ def test_auth_and_role_matrix(env, api):
         assert_error(c.get("/advisories/A1"), 401, "unauthenticated")
         assert_error(post_k(c, "/releases", {"package": "libz", "version": "2.0.0", "day": 0}), 401, "unauthenticated")
 
-    # Non-Bearer header scheme
+    # Non-Bearer / empty-token header schemes (ensure they reach the server, not h11-blocked)
     r = env["anon"].get("/summary", headers={"Authorization": "Basic dXNlcjpwYXNz"})
     assert_error(r, 401, "unauthenticated")
-    r = env["anon"].get("/summary", headers={"Authorization": "Bearer "})
+    r = env["anon"].get("/summary", headers={"Authorization": "Bearer"})
+    assert_error(r, 401, "unauthenticated")
+    r = env["anon"].get("/summary", headers={"Authorization": "Token tok-ops"})
     assert_error(r, 401, "unauthenticated")
 
     # Role matrix: endpoints forbidden to non-allowed callers
