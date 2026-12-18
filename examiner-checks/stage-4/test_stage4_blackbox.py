@@ -633,7 +633,7 @@ def test_stage3_export_import_upgrade_floors_and_exact_replay(base_url, api):
 
         s3_ref_key = "s3-upg-ref-key"
         s3_ref_status, s3_ref_ans = s3.post("/advisories", w3.feed, s3_adv_body, s3_ref_key)
-        assert s3_ref_status == 409 and s3_ref_ans["error"]["code"] == "already_published"
+        assert s3_ref_status == 409 and s3_ref_ans["error"]["code"] == "already_exists"
 
         doc = assert_status(s3.client.get("/_test/export", timeout=RESET_TIMEOUT), 200).json()
         assert_status(s4.client.post("/_test/import", json=doc, timeout=RESET_TIMEOUT), 204)
