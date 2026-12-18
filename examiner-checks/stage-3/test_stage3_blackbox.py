@@ -348,12 +348,12 @@ def test_plan_spec_example_api_worker_libz_and_rule_3_4_edges(env):
     }
 
     # Test 2 & 3: Untouched broken requirement doesn't block independent fix; missing required pkg blocks upgrade
-    rel("plain", "broken-a", "1.0.0", [("broken-b", "2.0.0", None)])
-    rel("plain", "broken-b", "1.0.0")  # pre-existing broken req on d3!
-    rel("plain", "indep",    "1.0.0")
-    rel("plain", "indep",    "2.0.0")
-    rel("plain", "needmiss", "1.0.0")
-    rel("plain", "needmiss", "2.0.0", [("not-installed", "1.0.0", None)])
+    rel("plain", "broken-a", "1.0.0", [("broken-b", "2.0.0", None)], day=2)
+    rel("plain", "broken-b", "1.0.0", day=2)  # pre-existing broken req on d3!
+    rel("plain", "indep",    "1.0.0", day=2)
+    rel("plain", "indep",    "2.0.0", day=2)
+    rel("plain", "needmiss", "1.0.0", day=2)
+    rel("plain", "needmiss", "2.0.0", [("not-installed", "1.0.0", None)], day=2)
     assert_status(post_k(env["feed"], "/advisories", {
         "advisory_id": "ADV-INDEP", "ecosystem": "plain", "package": "indep",
         "ranges": [{"introduced": None, "fixed": "2.0.0"}], "severity": 70, "likelihood": 100, "day": 2,
