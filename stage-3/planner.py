@@ -187,7 +187,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             bounds = in_map.get(pk)
             if bounds:
                 for lo, hi in bounds:
-                    if not _in_range(v, lo, hi):
+                    if not ((lo is None or v >= lo) and (hi is None or v < hi)):
                         return False
         rmap = requires.get(pk)
         if rmap:
@@ -196,7 +196,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
                 running = eligible_today[dep_id][2]
                 for d_pk, lo, hi in reqs:
                     dv = running.get(d_pk)
-                    if dv is None or not _in_range(dv, lo, hi):
+                    if dv is None or not ((lo is None or dv >= lo) and (hi is None or dv < hi)):
                         return False
         return True
 
@@ -324,7 +324,20 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             if ((wmask >> ((wd + t) % 7)) & 1) and not _is_frozen(freezes, day + t)
         ]
 
-    pair_specs_cache: dict[tuple[str, tuple[str, str]], tuple[int, dict[int, tuple], dict[int, float]]] = {}
+    eli_cache: dict[tuple, float] = {}
+    eli_get = eli_cache.get
+    specs_st_cache: dict[tuple, float] = {}
+    specs_st_get = specs_st_cache.get
+
+    def _unit_eli(sev: int, exploited: bool, post_p: float, fb_off: int, t_start: int) -> float:
+        key = (sev, exploited, post_p, fb_off, t_start)
+        val = eli_get(key)
+        if val is None:
+            val = _expected_loss_interval(1, sev, exploited, post_p, fb_off, t_start, end_k)
+            eli_cache[key] = val
+        return val
+
+    pair_specs_cache: dict[tuple[str, tuple[str, str]], tuple] = {}
 
     def _get_pair_specs(dep_id: str, pk: tuple[str, str]):
         pair = (dep_id, pk)
@@ -350,6 +363,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
         open_mask = 0
         open_specs: dict[int, tuple[int, bool, float, int]] = {}
         open_s0: dict[int, float] = {}
+        open_s0_total = 0.0
         for exp in exps:
             aid = exp["advisory_id"]
             b = abit.get(aid)
@@ -359,10 +373,17 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             sev, exploited, post_p = adv_params[aid]
             fb_off = exp["fix_by"] - day
             open_specs[b] = (sev, exploited, post_p, fb_off)
-            open_s0[b] = _expected_loss_interval(crit, sev, exploited, post_p, fb_off, 0, end_k)
+            ekey = (sev, exploited, post_p, fb_off, 0)
+            uv = eli_get(ekey)
+            if uv is None:
+                uv = _expected_loss_interval(1, sev, exploited, post_p, fb_off, 0, end_k)
+                eli_cache[ekey] = uv
+            v0 = crit * uv
+            open_s0[b] = v0
+            open_s0_total += v0
         if open_mask == 0:
             return None
-        res = (open_mask, open_specs, open_s0)
+        res = (open_mask, open_specs, open_s0, open_s0_total, tuple(open_specs.values()))
         pair_specs_cache[pair] = res
         return res
 
@@ -381,12 +402,15 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
                 b = lsb.bit_length() - 1
                 _, sev, exploited, post_p = alist[b]
                 fb_off = _fix_by(day, sev) - day
-                penalty += _expected_loss_interval(crit, sev, exploited, post_p, fb_off, 0, end_k)
+                penalty += crit * _unit_eli(sev, exploited, post_p, fb_off, 0)
                 o_specs.append((sev, exploited, post_p, fb_off))
                 om ^= lsb
             return False, -penalty, (), o_specs
 
-        open_mask, open_specs, open_s0 = info
+        if v_mask == 0:
+            return True, info[3], info[4], ()
+
+        open_mask, open_specs, open_s0, _, _ = info
         closed_mask = open_mask & ~v_mask
         gain = 0.0
         c_specs = []
@@ -409,7 +433,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
                 b = lsb.bit_length() - 1
                 _, sev, exploited, post_p = alist[b]
                 fb_off = _fix_by(day, sev) - day
-                penalty += _expected_loss_interval(crit, sev, exploited, post_p, fb_off, 0, end_k)
+                penalty += crit * _unit_eli(sev, exploited, post_p, fb_off, 0)
                 o_specs.append((sev, exploited, post_p, fb_off))
                 om ^= lsb
         return closed_mask != 0, gain - penalty, c_specs, o_specs
@@ -417,13 +441,27 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
     def _compute_st(t: int, s0: float, crit: int, c_specs, o_specs) -> float:
         if t == 0:
             return s0
+        if not o_specs and type(c_specs) is tuple:
+            skey = (c_specs, t)
+            uv = specs_st_get(skey)
+            if uv is None:
+                uv = 0.0
+                for sev, exploited, post_p, fb_off in c_specs:
+                    ekey = (sev, exploited, post_p, fb_off, t)
+                    ev = eli_get(ekey)
+                    if ev is None:
+                        ev = _expected_loss_interval(1, sev, exploited, post_p, fb_off, t, end_k)
+                        eli_cache[ekey] = ev
+                    uv += ev
+                specs_st_cache[skey] = uv
+            return crit * uv
         st = 0.0
         for sev, exploited, post_p, fb_off in c_specs:
-            st += _expected_loss_interval(crit, sev, exploited, post_p, fb_off, t, end_k)
+            st += _unit_eli(sev, exploited, post_p, fb_off, t)
         if o_specs:
             for sev, exploited, post_p, fb_off in o_specs:
-                st -= _expected_loss_interval(crit, sev, exploited, post_p, fb_off, t, end_k)
-        return st
+                st -= _unit_eli(sev, exploited, post_p, fb_off, t)
+        return crit * st
 
     def _bump_solution(running: dict, sol: dict) -> dict:
         """Greedily bump each package in multi-upgrade `sol` to its newest safe compatible version."""
@@ -466,7 +504,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
         info = _get_pair_specs(dep_id, pk)
         if info is None:
             continue
-        open_mask, open_specs, open_s0 = info
+        open_mask, open_specs, open_s0, open_s0_total, open_specs_tup = info
         crit, _, running = eligible_today[dep_id]
         cur = running[pk]
         vers = releases[pk]
@@ -494,7 +532,10 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             if not _allowed_single(dep_id, pk, v):
                 continue
             seen_masks_allowed.add(v_mask)
-            closes, net, c_specs, o_specs = _eval_pair_target(dep_id, pk, v_mask)
+            if v_mask == 0:
+                closes, net, c_specs, o_specs = True, open_s0_total, open_specs_tup, ()
+            else:
+                closes, net, c_specs, o_specs = _eval_pair_target(dep_id, pk, v_mask)
             if not closes:
                 continue
             if best_single_s0 is None or net > best_single_s0 or (net == best_single_s0 and v_idx > best_single_idx):
@@ -503,6 +544,8 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
                 best_single_c = c_specs
                 best_single_o = o_specs
                 best_single_closed_all = (open_mask & v_mask) == 0
+                if v_mask == 0:
+                    break
 
         if best_single_idx >= 0:
             if pk[0] == "plain":
@@ -515,10 +558,10 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             continue
 
         need_multi = best_single_idx < 0 or (
-            not best_single_closed_all and sum(open_s0.values()) > (best_single_s0 or 0.0) + 2000.0
+            not best_single_closed_all and open_s0_total > (best_single_s0 or 0.0) + 2000.0
         )
         if need_multi:
-            pri = sum(open_s0.values()) - (best_single_s0 or 0.0)
+            pri = open_s0_total - (best_single_s0 or 0.0)
             multi_candidates.append((pri, dep_id, pk, best_single_s0, all_open_by_pair[(dep_id, pk)], open_s0))
 
     if multi_candidates:
@@ -878,11 +921,25 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             members.append((dep_id, sol, delta0, True))
         bundles.append([len(bundles), np_sig, 0, members])
 
-    # 8. Greedy value-per-slot selection with exact live Rule 3 (`depsolve.allowed`) verification.
+    # 8. Greedy value-per-slot selection with exact O(deg) incremental Rule 3 verification.
     planned_by_dep: dict[str, dict] = {}
+    dplan_in_reqs: dict[str, dict[tuple[str, str], list[tuple]]] = {}
     paid: set[tuple] = set()
     slots_used = 0
     out: list[dict] = []
+
+    def _record_dplan(dep_id: str, spk: tuple[str, str], sv) -> None:
+        if not requires:
+            return
+        rmap = requires.get(spk)
+        if not rmap:
+            return
+        reqs = rmap.get(sv)
+        if not reqs:
+            return
+        din = dplan_in_reqs.setdefault(dep_id, {})
+        for r_pk, lo, hi in reqs:
+            din.setdefault(r_pk, []).append((lo, hi))
 
     def _bundle_cost(np_sig: tuple, plain_cost: int) -> int:
         c = plain_cost
@@ -902,26 +959,28 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
         heapq.heappush(heap, (-vps, -tot, bid))
 
     def _compatible_with_dplan(dep_id: str, dplan: dict, s_dict: dict) -> bool:
-        """Fast check whether dplan | s_dict is allowed when dplan and s_dict are each allowed alone."""
+        """Exact O(deg) check whether dplan | s_dict is allowed when each is allowed alone and disjoint."""
         if not dplan or not requires:
             return True
-        # Only need full depsolve.allowed if some package in s_dict has a static requirement edge
-        # to some package already in dplan (otherwise their requirement subgraphs are disjoint!).
-        touches = False
-        for spk in s_dict:
-            adj_s = pkg_static_adj.get(spk)
-            if adj_s:
-                for dpk in dplan:
-                    if dpk in adj_s:
-                        touches = True
-                        break
-            if touches:
-                break
-        if not touches:
-            return True
-        trial = dict(dplan)
-        trial.update(s_dict)
-        return depsolve.allowed(eligible_today[dep_id][2], requires, trial)
+        din = dplan_in_reqs.get(dep_id)
+        for spk, sv in s_dict.items():
+            # Cross-edges from s_dict -> dplan
+            rmap = requires.get(spk)
+            if rmap:
+                reqs = rmap.get(sv)
+                if reqs:
+                    for r_pk, lo, hi in reqs:
+                        dv = dplan.get(r_pk)
+                        if dv is not None and not ((lo is None or dv >= lo) and (hi is None or dv < hi)):
+                            return False
+            # Cross-edges from dplan -> s_dict
+            if din is not None:
+                bounds = din.get(spk)
+                if bounds:
+                    for lo, hi in bounds:
+                        if not ((lo is None or sv >= lo) and (hi is None or sv < hi)):
+                            return False
+        return True
 
     while slots_used < slots and heap:
         neg_vps, _, bid = heapq.heappop(heap)
@@ -970,6 +1029,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
                 continue
             for spk, sv in sorted(s_dict.items()):
                 dplan[spk] = sv
+                _record_dplan(dep_id, spk, sv)
                 if spk[0] != "plain":
                     paid.add((spk, sv))
                 out.append({"deployment_id": dep_id, "package": spk, "version": sv})
@@ -978,6 +1038,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
     # 9. Unconditional Stage 3 Rule 4 safety pass (reusing proved_unsat_comp to avoid redundant UNSAT calls).
     if slots_used < slots:
         rem_exps = []
+        seen_rem_sig: set[tuple] = set()
         for exp in exposures:
             did = exp["deployment_id"]
             if did not in eligible_today:
@@ -992,6 +1053,10 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             if cur is None or bisect_right(vers, cur) >= len(vers):
                 continue
             adv = advs[exp["advisory_id"]]
+            rsig = (did, pk, tuple(adv["ranges"]))
+            if rsig in seen_rem_sig:
+                continue
+            seen_rem_sig.add(rsig)
             crit = eligible_today[did][0]
             w = crit * adv["severity"]
             ex = adv["exploited_day"]
@@ -1033,6 +1098,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
                     for spk, sv in sorted(sol.items()):
                         need = 1 if spk[0] == "plain" or (spk, sv) not in paid else 0
                         dplan[spk] = sv
+                        _record_dplan(did, spk, sv)
                         if spk[0] != "plain":
                             paid.add((spk, sv))
                         slots_used += need
@@ -1074,6 +1140,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
                     if dplan and not _compatible_with_dplan(dep_id, dplan, {pk: target_key}):
                         continue
                     planned_by_dep.setdefault(dep_id, {})[pk] = target_key
+                    _record_dplan(dep_id, pk, target_key)
                     out.append({"deployment_id": dep_id, "package": pk, "version": target_key})
                 continue
             if slots_used >= slots:
@@ -1134,6 +1201,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
                 if dplan and not _compatible_with_dplan(dep_id, dplan, {pk: target_key}):
                     continue
                 planned_by_dep.setdefault(dep_id, {})[pk] = target_key
+                _record_dplan(dep_id, pk, target_key)
                 out.append({"deployment_id": dep_id, "package": pk, "version": target_key})
                 added = True
             if added:
