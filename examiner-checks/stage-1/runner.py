@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import pathlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -81,25 +82,31 @@ def main() -> int:
         print(f"[runner] Starting {svc_name} on internal network {network} (2 vCPU, 3 GiB, no outbound) ...")
         container, base_url, _ = dd.start_service(built_image, mode=dd.ISOLATED, name=svc_name, network=network)
 
-        pytest_cmd = (
-            "python -c \""
-            "import time, sys, httpx; "
-            "dl = time.monotonic() + 60.0; "
-            "url = sys.argv[1] + '/health'; "
-            "last = 'none'; "
+        wait_script = (
+            "import time, sys, httpx\n"
+            "dl = time.monotonic() + 60.0\n"
+            "url = sys.argv[1] + '/health'\n"
+            "last = 'none'\n"
             "while time.monotonic() < dl:\n"
-            "  try:\n"
-            "    r = httpx.get(url, timeout=2.0)\n"
-            "    if r.status_code == 200: print(f'[runner] /health 200 ready in {60-(dl-time.monotonic()):.2f}s'); sys.exit(0)\n"
-            "    last = str(r.status_code)\n"
-            "  except Exception as e: last = type(e).__name__\n"
-            "  time.sleep(0.25)\n"
-            "print(f'[runner] /health failed within 60s (last={last})', file=sys.stderr); sys.exit(1)"
-            "\" \"$EXPOSURE_BASE_URL\" && "
-            "pytest -v -s --tb=short /checks/test_stage1_blackbox.py"
+            "    try:\n"
+            "        r = httpx.get(url, timeout=2.0)\n"
+            "        if r.status_code == 200:\n"
+            "            print(f'[runner] /health 200 ready in {60-(dl-time.monotonic()):.2f}s')\n"
+            "            sys.exit(0)\n"
+            "        last = str(r.status_code)\n"
+            "    except Exception as e:\n"
+            "        last = type(e).__name__\n"
+            "    time.sleep(0.25)\n"
+            "print(f'[runner] /health failed within 60s (last={last})', file=sys.stderr)\n"
+            "sys.exit(1)\n"
         )
+        pytest_args = ["pytest", "-v", "-s", "--tb=short", "/checks/test_stage1_blackbox.py"]
         if args.pytest_k:
-            pytest_cmd += f" -k {args.pytest_k!r}"
+            pytest_args += ["-k", args.pytest_k]
+        pytest_cmd = (
+            f"python -c {shlex.quote(wait_script)} \"$EXPOSURE_BASE_URL\" && "
+            + " ".join(shlex.quote(a) for a in pytest_args)
+        )
 
         with contextlib.ExitStack() as stack:
             control.attach(stack, control_dir, container, track="exposure", seen_as="/control")
