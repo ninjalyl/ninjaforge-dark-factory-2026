@@ -1,20 +1,23 @@
-"""The §14 starting policy, exactly as specified. Pure, deterministic, stdlib-only.
+"""The Stage 2 starting policy (§14 with ecosystems, slot sharing, freezes and yanks).
 
-make_plan(day, slots, fleet) -> [{"deployment_id", "package", "version": (M, m, p)}, ...]
+make_plan(day, slots, fleet) -> [{"deployment_id", "package": (eco, name), "version": key}]
+`fleet["releases"]` already excludes yanked releases. Pure and deterministic.
 """
 from __future__ import annotations
 
 from bisect import bisect_right
 
 
-def in_range(v, rng):
-    lo, hi = rng
-    return (lo is None or v >= lo) and (hi is None or v < hi)
-
-
 def in_any(v, ranges):
-    for r in ranges:
-        if in_range(v, r):
+    for lo, hi in ranges:
+        if (lo is None or v >= lo) and (hi is None or v < hi):
+            return True
+    return False
+
+
+def frozen(dep, day):
+    for f, u in dep.get("freezes", ()):
+        if f <= day <= u:
             return True
     return False
 
@@ -36,32 +39,36 @@ def make_plan(day: int, slots: int, fleet: dict) -> list:
     wd = day % 7
     cands = []
     for exp in fleet["exposures"]:
-        dep = deps.get(exp["deployment_id"])
-        if dep is None or wd not in dep["windows"]:
+        did = exp["deployment_id"]
+        dep = deps.get(did)
+        if dep is None or wd not in dep["windows"] or frozen(dep, day):
             continue
-        pkg = exp["package"]
-        cur = dep["packages"].get(pkg)
+        pk = exp["package"]
+        cur = dep["packages"].get(pk)
         if cur is None:
             continue
         adv = advs[exp["advisory_id"]]
-        vers = releases.get(pkg, [])
-        target = None
-        for v in vers[bisect_right(vers, cur):]:
-            if not in_any(v, adv["ranges"]):
-                target = v
-                break
-        if target is None:
+        vers = releases.get(pk, [])
+        closing = [v for v in vers[bisect_right(vers, cur):] if not in_any(v, adv["ranges"])]
+        if not closing:
             continue
-        cands.append((-weight(dep["criticality"], adv, exp, day),
-                      exp["deployment_id"], exp["advisory_id"], pkg, target))
-    cands.sort()
+        cands.append((-weight(dep["criticality"], adv, exp, day), did, exp["advisory_id"],
+                      pk, closing))
+    cands.sort(key=lambda c: (c[0], c[1], c[2]))
     out = []
     used = set()
-    for _, dep_id, _adv, pkg, target in cands:
-        if len(out) >= slots:
-            break
-        if (dep_id, pkg) in used:
+    shared = set()
+    nslots = 0
+    for _, did, _aid, pk, closing in cands:
+        if (did, pk) in used:
             continue
-        used.add((dep_id, pkg))
-        out.append({"deployment_id": dep_id, "package": pkg, "version": target})
+        for v in closing:
+            need = 1 if pk[0] == "plain" or (pk, v) not in shared else 0
+            if nslots + need <= slots:
+                used.add((did, pk))
+                if pk[0] != "plain":
+                    shared.add((pk, v))
+                nslots += need
+                out.append({"deployment_id": did, "package": pk, "version": v})
+                break
     return out
