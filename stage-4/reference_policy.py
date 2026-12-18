@@ -1,4 +1,4 @@
-"""The Stage 3 starting policy: §14 with ecosystems, shared slots, freezes, yanks and
+"""The Stage 4 starting policy (Stage 3 with accepted exposures left off the list): §14 with ecosystems, shared slots, freezes, yanks and
 requirements (rule 3, third sentence), with the "walk again" and fewest-upgrade-set steps.
 
 make_plan(day, slots, fleet) -> [{"deployment_id", "package": (eco, name), "version": key}]
@@ -47,6 +47,8 @@ def make_plan(day: int, slots: int, fleet: dict) -> list:
     cands = []
     memo = {}
     for exp in fleet["exposures"]:
+        if exp.get("accepted_until") is not None:
+            continue  # accepted on the plan's day: left off the list
         did = exp["deployment_id"]
         dep = deps.get(did)
         if dep is None or wd not in dep["windows"] or frozen(dep, day):
