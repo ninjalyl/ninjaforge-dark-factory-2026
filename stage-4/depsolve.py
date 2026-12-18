@@ -45,28 +45,40 @@ def allowed(running: dict, requires: dict, upgrades: dict) -> bool:
     """
     if not upgrades:
         return True
-    after = dict(running)
-    after.update(upgrades)
-    moved = set(upgrades)
     req_get = requires.get
-    for pk, v in after.items():
+    up_get = upgrades.get
+    run_get = running.get
+    # Check upgraded packages first (fast failure on outgoing reqs).
+    for pk, v in upgrades.items():
         rmap = req_get(pk)
         if not rmap:
             continue
         reqs = rmap.get(v)
         if not reqs:
             continue
-        if pk in moved:
-            for dep_pk, lo, hi in reqs:
-                dv = after.get(dep_pk)
-                if dv is None or not ((lo is None or dv >= lo) and (hi is None or dv < hi)):
+        for dep_pk, lo, hi in reqs:
+            dv = up_get(dep_pk)
+            if dv is None:
+                dv = run_get(dep_pk)
+                if dv is None:
                     return False
-        else:
-            for dep_pk, lo, hi in reqs:
-                if dep_pk in moved:
-                    dv = after[dep_pk]
-                    if not ((lo is None or dv >= lo) and (hi is None or dv < hi)):
-                        return False
+            if not ((lo is None or dv >= lo) and (hi is None or dv < hi)):
+                return False
+    # Check non-upgraded running packages whose requirements target an upgraded package.
+    for pk, v in running.items():
+        if pk in upgrades:
+            continue
+        rmap = req_get(pk)
+        if not rmap:
+            continue
+        reqs = rmap.get(v)
+        if not reqs:
+            continue
+        for dep_pk, lo, hi in reqs:
+            dv = up_get(dep_pk)
+            if dv is not None:
+                if not ((lo is None or dv >= lo) and (hi is None or dv < hi)):
+                    return False
     return True
 
 
@@ -113,6 +125,16 @@ def closing_set(
     eco = package[0]
     is_plain_pkg = eco == "plain"
     req_get = requires.get
+
+    # Any target release requiring a package not installed on this deployment can never hold.
+    rmap_pkg = req_get(package)
+    if rmap_pkg:
+        targets = [
+            v for v in targets
+            if all(dep_pk in running for dep_pk, _, _ in rmap_pkg.get(v, ()))
+        ]
+        if not targets:
+            return None
 
     # Base state after `planned` is applied.
     base_after = dict(running)
