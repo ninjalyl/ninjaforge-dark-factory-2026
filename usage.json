@@ -1,0 +1,24 @@
+{
+  "workspace": "/Users/lyl/Developer/dark-factory-runs/exposure-c2-run-1",
+  "sessions": 2,
+  "models": {
+    "claude-fable-5-2": {
+      "input": 212,
+      "cache_write": 204375,
+      "cache_read": 10640925,
+      "output": 40122,
+      "first": "2026-12-18T06:06:33.932Z",
+      "last": "2026-12-18T08:44:31.764Z",
+      "sessions": 1
+    },
+    "claude-opus-5-5": {
+      "input": 520,
+      "cache_write": 434742,
+      "cache_read": 40594921,
+      "output": 213087,
+      "first": "2026-12-18T06:08:08.318Z",
+      "last": "2026-12-18T08:44:16.310Z",
+      "sessions": 1
+    }
+  }
+}
