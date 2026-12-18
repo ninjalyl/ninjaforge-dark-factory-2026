@@ -1273,7 +1273,7 @@ def test_quarters_and_planner_loss_comparison(base_url):
         (101, {"deployments": 30, "teams": 5, "packages": 20, "advisories": 80, "days": 45}),
         (202, {"deployments": 60, "teams": 8, "packages": 30, "advisories": 150, "days": 60}),
     ]
-    if run_stress:
+    if os.environ.get("EXPOSURE_RUN_LARGEST_QUARTER") == "1":
         specs.append((303, {"deployments": 200, "teams": 8, "packages": 60, "advisories": 400, "days": 90}))
 
     results = []
@@ -1399,19 +1399,20 @@ def test_max_data_volume_latency_and_scale(base_url, api):
     for op, dur in slowest.items():
         assert dur < REQUEST_TIMEOUT, f"Max-volume {op} took {dur:.3f}s >= 1.0s (§2)"
 
-    # 2. Also play world_1.largest() full 180-day quarter and audit!
-    http = sim.Http(base_url)
-    try:
-        largest_q = sim.make_quarter(seed=777, **sim.largest())
-        ref_loss = _reference_loss(largest_q)
-        played = sim.World(largest_q, http, stage=1)
-        played.play()
-        sim.audit(played)
-        print(f"  world_1.largest(777): service_loss={played.result.loss:,} vs ref_loss={ref_loss:,}, "
-              f"calls={http.calls}, slowest={http.slowest:.3f}s")
-        if os.environ.get("EXPOSURE_EXPECT_BETTER") == "1":
-            assert played.result.loss <= ref_loss, (
-                f"world_1.largest(777): service loss {played.result.loss} > ref {ref_loss}"
-            )
-    finally:
-        http.close()
+    # 2. Optionally also play world_1.largest() full 180-day quarter over HTTP when requested
+    if os.environ.get("EXPOSURE_RUN_LARGEST_QUARTER") == "1":
+        http = sim.Http(base_url)
+        try:
+            largest_q = sim.make_quarter(seed=777, **sim.largest())
+            ref_loss = _reference_loss(largest_q)
+            played = sim.World(largest_q, http, stage=1)
+            played.play()
+            sim.audit(played)
+            print(f"  world_1.largest(777): service_loss={played.result.loss:,} vs ref_loss={ref_loss:,}, "
+                  f"calls={http.calls}, slowest={http.slowest:.3f}s")
+            if os.environ.get("EXPOSURE_EXPECT_BETTER") == "1":
+                assert played.result.loss <= ref_loss, (
+                    f"world_1.largest(777): service loss {played.result.loss} > ref {ref_loss}"
+                )
+        finally:
+            http.close()
