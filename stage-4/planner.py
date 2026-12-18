@@ -1,9 +1,10 @@
-"""Stage-3 patch planner minimizing cumulative quarter risk loss (§11).
+"""Stage-4 patch planner minimizing cumulative quarter risk loss (§11).
 
-Pure, deterministic, stdlib-only. Satisfies Stage 3 §1 rules 3 and 4 with
+Pure, deterministic, stdlib-only. Satisfies Stage 4 §1 rules 3 and 4 with
 dependency requirement solving (depsolve.py), cross-deployment shared-slot
 multi-upgrade bundling, ecosystem version ordering, scheduled freeze lookahead,
-yanked-release exclusion, O(1) Bayesian risk, and rolling-horizon dual pricing.
+yanked-release exclusion, accepted-risk deferral & Rule 4 exemption,
+O(1) Bayesian risk with late-exploit posterior, and rolling-horizon dual pricing.
 """
 from __future__ import annotations
 
@@ -14,9 +15,12 @@ import math
 import depsolve
 
 _R = math.exp(-0.1)
-_INV_1MR = 1.0 / (1.0 - _R)
+_ONE_MINUS_R = 1.0 - _R
+_INV_1MR = 1.0 / _ONE_MINUS_R
 _R_POW = tuple(_R ** k for k in range(128))
 _BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
+_LATE_FLAG_SHARE = 0.35
+_FAIL_PROB = 0.20
 
 _HORIZON_STD = 14
 _HORIZON_LARGE = 8
@@ -53,7 +57,8 @@ def _expected_loss_interval(
     crit: int,
     severity: int,
     exploited: bool,
-    post_p: float,
+    p_already: float,
+    p_future: float,
     fix_by_offset: int,
     start_k: int,
     end_k: int,
@@ -68,38 +73,51 @@ def _expected_loss_interval(
         on_days = on_end - start_k + 1 if on_end >= start_k else 0
         ov_days = end_k - ov_start + 1 if end_k >= ov_start else 0
         return float(base * 10 * (on_days + 5 * ov_days))
-    if post_p <= 0.0:
+    if p_already <= 0.0 and p_future <= 0.0:
         on_days = on_end - start_k + 1 if on_end >= start_k else 0
         ov_days = end_k - ov_start + 1 if end_k >= ov_start else 0
         return float(base * (on_days + 5 * ov_days))
 
-    nine_p = 9.0 * post_p
-    one_plus_9p = 1.0 + nine_p
+    nine_pf = 9.0 * p_future
+    one_plus_9p = 1.0 + 9.0 * (p_already + p_future)
     total = 0.0
     if on_end >= start_k:
         l1 = on_end - start_k + 1
         r1 = _R_POW[start_k] if start_k < 128 else _R ** start_k
         r2 = _R_POW[on_end + 1] if on_end + 1 < 128 else _R ** (on_end + 1)
-        total += l1 * one_plus_9p - nine_p * (r1 - r2) * _INV_1MR
+        total += l1 * one_plus_9p - nine_pf * (r1 - r2) * _INV_1MR
     if end_k >= ov_start:
         l2 = end_k - ov_start + 1
         r1 = _R_POW[ov_start] if ov_start < 128 else _R ** ov_start
         r2 = _R_POW[end_k + 1] if end_k + 1 < 128 else _R ** (end_k + 1)
-        total += 5.0 * (l2 * one_plus_9p - nine_p * (r1 - r2) * _INV_1MR)
+        total += 5.0 * (l2 * one_plus_9p - nine_pf * (r1 - r2) * _INV_1MR)
     return base * total
 
 
-def _adv_post_p(adv: dict, day: int) -> tuple[bool, float]:
+def _adv_post_p(adv: dict, day: int) -> tuple[bool, float, float]:
+    """Return (exploited_told, p_already_unflagged, p_future) accounting for late flags."""
     ex = adv["exploited_day"]
     if ex is not None and ex <= day:
-        return True, 1.0
+        return True, 1.0, 0.0
     p = adv["likelihood"] / 1000.0
     if p <= 0.0:
-        return False, 0.0
+        return False, 0.0, 0.0
     age = day - adv["published_day"]
+    if age < 0:
+        age = 0
     surv = _rpow(age)
-    denom = (1.0 - p) + p * surv
-    return False, (p * surv / denom) if denom > 0.0 else 0.0
+    p_fut_num = p * surv
+    p_hid_num = 0.0
+    if age >= 1:
+        j_start = age - 6 if age > 7 else 1
+        coeff = p * _ONE_MINUS_R * (_LATE_FLAG_SHARE / 7.0)
+        for j in range(j_start, age + 1):
+            p_hid_num += _rpow(j - 1) * (7 - (age - j))
+        p_hid_num *= coeff
+    denom = (1.0 - p) + p_fut_num + p_hid_num
+    if denom <= 0.0:
+        return False, 0.0, 0.0
+    return False, p_hid_num / denom, p_fut_num / denom
 
 
 def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
@@ -115,8 +133,9 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
     wd = day % 7
     end_k = _TOTAL_H - 1
 
-    # 1. Inspect all deployments: window masks, freezes, eligibility today, next_gap.
+    # 1. Inspect all deployments: window masks, freezes, eligibility today, next_gap, next_gap2.
     eligible_today: dict[str, tuple[int, int, dict]] = {}  # did -> (crit, next_gap, pkgs)
+    dep_next_gap2: dict[str, int] = {}
     dep_wmask: dict[str, int] = {}
     dep_freezes: dict[str, list | tuple] = {}
     pkg_install_count: dict[tuple[str, str], int] = {}
@@ -139,11 +158,20 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
         if active_f and _is_frozen(active_f, day):
             continue
         next_gap = 28
+        next_gap2 = 35
+        found_first = False
         for t in range(1, 29):
             if ((wmask >> ((wd + t) % 7)) & 1) and (not active_f or not _is_frozen(active_f, day + t)):
-                next_gap = t
-                break
+                if not found_first:
+                    next_gap = t
+                    found_first = True
+                else:
+                    next_gap2 = t
+                    break
+        if found_first and next_gap2 == 35:
+            next_gap2 = next_gap + 7
         eligible_today[dep_id] = (dep["criticality"], next_gap, pkgs)
+        dep_next_gap2[dep_id] = next_gap2
         for pk in pkgs:
             pkg_eligible_deps.setdefault(pk, []).append(dep_id)
 
@@ -215,11 +243,11 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
         return tuple((p, running[p]) for p in sorted(seen))
 
     # 3. Precompute per-advisory posterior exploit params and per-package release masks.
-    adv_params: dict[str, tuple[int, bool, float]] = {}
+    adv_params: dict[str, tuple[int, bool, float, float]] = {}
     advs_by_pkg: dict[tuple[str, str], list[tuple[str, dict]]] = {}
     for aid, adv in advs.items():
-        exploited, post_p = _adv_post_p(adv, day)
-        adv_params[aid] = (adv["severity"], exploited, post_p)
+        exploited, p_already, p_future = _adv_post_p(adv, day)
+        adv_params[aid] = (adv["severity"], exploited, p_already, p_future)
         advs_by_pkg.setdefault(adv["package"], []).append((aid, adv))
 
     max_rel = max((len(vs) for vs in releases.values()), default=0)
@@ -241,7 +269,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
         p30 = min(idx + 1, n - 2) / (n - 2)
         return 0.70 * p70 + 0.45 * p30
 
-    pkg_adv_list: dict[tuple[str, str], list[tuple[str, int, bool, float]]] = {}
+    pkg_adv_list: dict[tuple[str, str], list[tuple[str, int, bool, float, float]]] = {}
     pkg_adv_bit: dict[tuple[str, str], dict[str, int]] = {}
     pkg_ver_masks: dict[tuple[str, str], list[int]] = {}
     pkg_ver_idx: dict[tuple[str, str], dict] = {}
@@ -258,8 +286,8 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
         abit: dict[str, int] = {}
         for b, (aid, adv) in enumerate(alist_raw):
             abit[aid] = b
-            sev, exploited, post_p = adv_params[aid]
-            alist.append((aid, sev, exploited, post_p))
+            sev, exploited, p_already, p_future = adv_params[aid]
+            alist.append((aid, sev, exploited, p_already, p_future))
             bit = 1 << b
             for lo, hi in adv["ranges"]:
                 lo_i = 0 if lo is None else bisect_left(vers, lo)
@@ -293,6 +321,8 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
     nonplain_open_deps_by_pkg: dict[tuple[str, str], set[str]] = {}
 
     for exp in exposures:
+        if exp["advisory_id"] not in advs:
+            continue
         dep_id = exp["deployment_id"]
         pk = exp["package"]
         pair = (dep_id, pk)
@@ -302,10 +332,12 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
                 today_open_pairs.append(pair)
             elif pk[0] == "plain":
                 other_plain_pairs.append(pair)
-            if pk[0] != "plain":
+            if pk[0] != "plain" and exp.get("accepted_until") is None:
                 nonplain_open_deps_by_pkg.setdefault(pk, set()).add(dep_id)
         else:
             all_open_by_pair[pair].append(exp)
+            if pk[0] != "plain" and exp.get("accepted_until") is None:
+                nonplain_open_deps_by_pkg.setdefault(pk, set()).add(dep_id)
 
     mask_days_cache: dict[tuple[int, int], list[int]] = {}
 
@@ -329,11 +361,15 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
     specs_st_cache: dict[tuple, float] = {}
     specs_st_get = specs_st_cache.get
 
-    def _unit_eli(sev: int, exploited: bool, post_p: float, fb_off: int, t_start: int) -> float:
-        key = (sev, exploited, post_p, fb_off, t_start)
+    def _unit_eli(
+        sev: int, exploited: bool, p_already: float, p_future: float, fb_off: int, t_start: int
+    ) -> float:
+        if t_start > end_k:
+            return 0.0
+        key = (sev, exploited, p_already, p_future, fb_off, t_start)
         val = eli_get(key)
         if val is None:
-            val = _expected_loss_interval(1, sev, exploited, post_p, fb_off, t_start, end_k)
+            val = _expected_loss_interval(1, sev, exploited, p_already, p_future, fb_off, t_start, end_k)
             eli_cache[key] = val
         return val
 
@@ -361,29 +397,45 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             return None
         crit = dep["criticality"]
         open_mask = 0
-        open_specs: dict[int, tuple[int, bool, float, int]] = {}
+        owed_mask = 0
+        open_specs: dict[int, tuple[int, bool, float, float, int, int]] = {}
         open_s0: dict[int, float] = {}
         open_s0_total = 0.0
+        min_acc_off = end_k + 1
         for exp in exps:
             aid = exp["advisory_id"]
             b = abit.get(aid)
             if b is None:
                 continue
-            open_mask |= (1 << b)
-            sev, exploited, post_p = adv_params[aid]
+            bit = 1 << b
+            open_mask |= bit
+            acc_u = exp.get("accepted_until")
+            if acc_u is None:
+                owed_mask |= bit
+                acc_off = 0
+            else:
+                acc_off = acc_u - day + 1
+                if acc_off < 0:
+                    acc_off = 0
+            if acc_off < min_acc_off:
+                min_acc_off = acc_off
+            sev, exploited, p_already, p_future = adv_params[aid]
             fb_off = exp["fix_by"] - day
-            open_specs[b] = (sev, exploited, post_p, fb_off)
-            ekey = (sev, exploited, post_p, fb_off, 0)
-            uv = eli_get(ekey)
-            if uv is None:
-                uv = _expected_loss_interval(1, sev, exploited, post_p, fb_off, 0, end_k)
-                eli_cache[ekey] = uv
+            open_specs[b] = (sev, exploited, p_already, p_future, fb_off, acc_off)
+            if acc_off > end_k:
+                uv = 0.0
+            else:
+                ekey = (sev, exploited, p_already, p_future, fb_off, acc_off)
+                uv = eli_get(ekey)
+                if uv is None:
+                    uv = _expected_loss_interval(1, sev, exploited, p_already, p_future, fb_off, acc_off, end_k)
+                    eli_cache[ekey] = uv
             v0 = crit * uv
             open_s0[b] = v0
             open_s0_total += v0
         if open_mask == 0:
             return None
-        res = (open_mask, open_specs, open_s0, open_s0_total, tuple(open_specs.values()))
+        res = (open_mask, owed_mask, open_specs, open_s0, open_s0_total, tuple(open_specs.values()), min_acc_off)
         pair_specs_cache[pair] = res
         return res
 
@@ -400,18 +452,19 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             while om:
                 lsb = om & -om
                 b = lsb.bit_length() - 1
-                _, sev, exploited, post_p = alist[b]
+                _, sev, exploited, p_already, p_future = alist[b]
                 fb_off = _fix_by(day, sev) - day
-                penalty += crit * _unit_eli(sev, exploited, post_p, fb_off, 0)
-                o_specs.append((sev, exploited, post_p, fb_off))
+                penalty += crit * _unit_eli(sev, exploited, p_already, p_future, fb_off, 0)
+                o_specs.append((sev, exploited, p_already, p_future, fb_off, 0))
                 om ^= lsb
             return False, -penalty, (), o_specs
 
         if v_mask == 0:
-            return True, info[3], info[4], ()
+            return (info[1] != 0), info[4], info[5], ()
 
-        open_mask, open_specs, open_s0, _, _ = info
+        open_mask, owed_mask, open_specs, open_s0, _, _, _ = info
         closed_mask = open_mask & ~v_mask
+        closes_owed = (owed_mask & ~v_mask) != 0
         gain = 0.0
         c_specs = []
         cm = closed_mask
@@ -431,12 +484,12 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             while om:
                 lsb = om & -om
                 b = lsb.bit_length() - 1
-                _, sev, exploited, post_p = alist[b]
+                _, sev, exploited, p_already, p_future = alist[b]
                 fb_off = _fix_by(day, sev) - day
-                penalty += crit * _unit_eli(sev, exploited, post_p, fb_off, 0)
-                o_specs.append((sev, exploited, post_p, fb_off))
+                penalty += crit * _unit_eli(sev, exploited, p_already, p_future, fb_off, 0)
+                o_specs.append((sev, exploited, p_already, p_future, fb_off, 0))
                 om ^= lsb
-        return closed_mask != 0, gain - penalty, c_specs, o_specs
+        return closes_owed, gain - penalty, c_specs, o_specs
 
     def _compute_st(t: int, s0: float, crit: int, c_specs, o_specs) -> float:
         if t == 0:
@@ -446,21 +499,26 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             uv = specs_st_get(skey)
             if uv is None:
                 uv = 0.0
-                for sev, exploited, post_p, fb_off in c_specs:
-                    ekey = (sev, exploited, post_p, fb_off, t)
+                for sev, exploited, p_already, p_future, fb_off, acc_off in c_specs:
+                    ts = t if t >= acc_off else acc_off
+                    if ts > end_k:
+                        continue
+                    ekey = (sev, exploited, p_already, p_future, fb_off, ts)
                     ev = eli_get(ekey)
                     if ev is None:
-                        ev = _expected_loss_interval(1, sev, exploited, post_p, fb_off, t, end_k)
+                        ev = _expected_loss_interval(1, sev, exploited, p_already, p_future, fb_off, ts, end_k)
                         eli_cache[ekey] = ev
                     uv += ev
                 specs_st_cache[skey] = uv
             return crit * uv
         st = 0.0
-        for sev, exploited, post_p, fb_off in c_specs:
-            st += _unit_eli(sev, exploited, post_p, fb_off, t)
+        for sev, exploited, p_already, p_future, fb_off, acc_off in c_specs:
+            ts = t if t >= acc_off else acc_off
+            st += _unit_eli(sev, exploited, p_already, p_future, fb_off, ts)
         if o_specs:
-            for sev, exploited, post_p, fb_off in o_specs:
-                st -= _unit_eli(sev, exploited, post_p, fb_off, t)
+            for sev, exploited, p_already, p_future, fb_off, acc_off in o_specs:
+                ts = t if t >= acc_off else acc_off
+                st -= _unit_eli(sev, exploited, p_already, p_future, fb_off, ts)
         return crit * st
 
     def _bump_solution(running: dict, sol: dict) -> dict:
@@ -504,7 +562,11 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
         info = _get_pair_specs(dep_id, pk)
         if info is None:
             continue
-        open_mask, open_specs, open_s0, open_s0_total, open_specs_tup = info
+        open_mask, owed_mask, open_specs, open_s0, open_s0_total, open_specs_tup, min_acc_off = info
+        if owed_mask == 0:
+            # Every exposure on this pair is accepted on `day`: skip Rule 4 & slot spending today
+            # (non-plain pairs can still piggyback for 0 slots in Step 7b / Step 10).
+            continue
         crit, _, running = eligible_today[dep_id]
         cur = running[pk]
         vers = releases[pk]
@@ -523,7 +585,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
 
         for v_idx in range(n - 1, next_idx - 1, -1):
             v_mask = masks[v_idx]
-            if (open_mask & ~v_mask) == 0:
+            if (owed_mask & ~v_mask) == 0:
                 continue
             has_any_closer_ver = True
             if v_mask in seen_masks_allowed:
@@ -543,7 +605,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
                 best_single_idx = v_idx
                 best_single_c = c_specs
                 best_single_o = o_specs
-                best_single_closed_all = (open_mask & v_mask) == 0
+                best_single_closed_all = (owed_mask & v_mask) == 0
                 if v_mask == 0:
                     break
 
@@ -561,8 +623,10 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             not best_single_closed_all and open_s0_total > (best_single_s0 or 0.0) + 2000.0
         )
         if need_multi:
-            pri = open_s0_total - (best_single_s0 or 0.0)
-            multi_candidates.append((pri, dep_id, pk, best_single_s0, all_open_by_pair[(dep_id, pk)], open_s0))
+            owed_exps = [e for e in all_open_by_pair[(dep_id, pk)] if e.get("accepted_until") is None]
+            if owed_exps:
+                pri = open_s0_total - (best_single_s0 or 0.0)
+                multi_candidates.append((pri, dep_id, pk, best_single_s0, owed_exps, open_s0))
 
     if multi_candidates:
         multi_candidates.sort(key=lambda x: (-x[0], x[1], x[2]))
@@ -649,7 +713,9 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             info = _get_pair_specs(dep_id, pk)
             if info is None:
                 continue
-            open_mask = info[0]
+            owed_mask = info[1]
+            if owed_mask == 0:
+                continue
             dep = deps[dep_id]
             cur = dep["packages"][pk]
             vers = releases[pk]
@@ -661,7 +727,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             seen_m = set()
             for v_idx in range(len(vers) - 1, next_idx - 1, -1):
                 vm = masks[v_idx]
-                if (open_mask & ~vm) == 0 or vm in seen_m:
+                if (owed_mask & ~vm) == 0 or vm in seen_m:
                     continue
                 seen_m.add(vm)
                 cl, net, cs, os_ = _eval_pair_target(dep_id, pk, vm)
@@ -669,6 +735,8 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
                     best_s0 = net
                     best_c = cs
                     best_o = os_
+                    if vm == 0:
+                        break
             if best_s0 is not None:
                 other_plain_items.append((dep_id, pk, -1, best_s0, dep["criticality"], best_c, best_o))
 
@@ -716,17 +784,34 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
 
         plain_cap = [max(1, slots - min(np_pkgs_on_day[t], max(0, slots // 2))) for t in range(horizon)]
 
+        f_prob = _FAIL_PROB
+        one_m_f = 1.0 - f_prob
         item_options: list[list[tuple[int, float]]] = []
         day_items: list[list[tuple[int, float]]] = [[] for _ in range(horizon)]
         n_today_pool = len(today_pool)
         for idx, it in enumerate(pool):
             dep_id, pk, _, s0, crit, c_specs, o_specs = it
             allowed = _allowed_days(dep_id, horizon)
-            opts: list[tuple[int, float]] = []
-            for t in allowed:
-                st = _compute_st(t, s0, crit, c_specs, o_specs)
-                opts.append((t, st))
-                day_items[t].append((idx, st))
+            if f_prob > 0.0 and allowed:
+                raw_vals = [_compute_st(t, s0, crit, c_specs, o_specs) for t in allowed]
+                t_last = allowed[-1]
+                tail_gap = (t_last - allowed[-2]) if len(allowed) >= 2 else 7
+                t_after = t_last + tail_gap
+                nxt = _compute_st(t_after, s0, crit, c_specs, o_specs) if t_after <= end_k else 0.0
+                eff_vals = [0.0] * len(allowed)
+                for j in range(len(allowed) - 1, -1, -1):
+                    se = one_m_f * raw_vals[j] + f_prob * nxt
+                    eff_vals[j] = se
+                    nxt = se
+                opts = list(zip(allowed, eff_vals))
+                for t, st in opts:
+                    day_items[t].append((idx, st))
+            else:
+                opts = []
+                for t in allowed:
+                    st = _compute_st(t, s0, crit, c_specs, o_specs)
+                    opts.append((t, st))
+                    day_items[t].append((idx, st))
             item_options.append(opts)
             if idx < n_today_pool:
                 today_pool_opts[(dep_id, pk)] = opts
@@ -776,6 +861,54 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
 
     # 7. Build unified bundle candidates.
     bundles: list[list] = []
+    f_prob = _FAIL_PROB
+    one_m_f = 1.0 - f_prob
+
+    def _fail_delta0(dep_id: str, s0: float, crit: int, c_specs, o_specs, f_days, mu_div: float = 1.0) -> float:
+        """Expected marginal gain of attempting today vs waiting for best future window under failure prob."""
+        if f_prob <= 0.0:
+            if mu_nonzero:
+                best_other = 0.0
+                for u in f_days:
+                    val = _compute_st(u, s0, crit, c_specs, o_specs) - (mu[u] * mu_div)
+                    if val > best_other:
+                        best_other = val
+                return s0 - best_other
+            if f_days:
+                return s0 - _compute_st(f_days[0], s0, crit, c_specs, o_specs)
+            return s0
+
+        if not f_days:
+            ng = eligible_today[dep_id][1]
+            s_ng = _compute_st(ng, s0, crit, c_specs, o_specs) if ng <= end_k else 0.0
+            se0 = one_m_f * s0 + f_prob * s_ng
+            return se0
+
+        if not mu_nonzero:
+            ng1 = f_days[0]
+            ng2 = dep_next_gap2[dep_id]
+            s1 = _compute_st(ng1, s0, crit, c_specs, o_specs)
+            s2 = _compute_st(ng2, s0, crit, c_specs, o_specs) if ng2 <= end_k else 0.0
+            se1 = one_m_f * s1 + f_prob * s2
+            return one_m_f * (s0 - se1)
+
+        raw = [_compute_st(u, s0, crit, c_specs, o_specs) for u in f_days]
+        t_last = f_days[-1]
+        tail_gap = (t_last - f_days[-2]) if len(f_days) >= 2 else 7
+        t_after = t_last + tail_gap
+        nxt = _compute_st(t_after, s0, crit, c_specs, o_specs) if t_after <= end_k else 0.0
+        best_other = 0.0
+        se_first = 0.0
+        for j in range(len(f_days) - 1, -1, -1):
+            se = one_m_f * raw[j] + f_prob * nxt
+            nxt = se
+            if j == 0:
+                se_first = se
+            val = se - (mu[f_days[j]] * mu_div)
+            if val > best_other:
+                best_other = val
+        se0 = one_m_f * s0 + f_prob * se_first
+        return se0 - best_other
 
     # 7a. Plain single-upgrade bundles (1 dep, 1 slot)
     for it in single_plain_items:
@@ -783,26 +916,22 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
         if s0 < 0.0:
             continue
         opts = today_pool_opts.get((dep_id, pk))
-        best_other = 0.0
         if opts is not None:
+            se0 = opts[0][1] if (opts and opts[0][0] == 0) else s0
+            best_other = 0.0
             for u, su in opts:
                 if u != 0:
                     val = su - mu[u]
                     if val > best_other:
                         best_other = val
+            delta0 = se0 - best_other
         elif not mu_nonzero:
             ng = eligible_today[dep_id][1]
-            if ng < horizon:
-                val = _compute_st(ng, s0, crit, c_specs, o_specs)
-                if val > best_other:
-                    best_other = val
+            f_days = (ng,) if ng < horizon else ()
+            delta0 = _fail_delta0(dep_id, s0, crit, c_specs, o_specs, f_days, 1.0)
         else:
-            for u in _allowed_days(dep_id, horizon):
-                if u != 0:
-                    val = _compute_st(u, s0, crit, c_specs, o_specs) - mu[u]
-                    if val > best_other:
-                        best_other = val
-        delta0 = s0 - best_other
+            f_days = [u for u in _allowed_days(dep_id, horizon) if u != 0]
+            delta0 = _fail_delta0(dep_id, s0, crit, c_specs, o_specs, f_days, 1.0)
         bundles.append([len(bundles), (), 1, [(dep_id, {pk: releases[pk][v_idx]}, max(0.0, delta0), True)]])
 
     # 7b. Non-plain single-upgrade shared bundles
@@ -836,6 +965,13 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
                             ng = eligible_today[dep_id][1]
                             f_days = (ng,) if ng < horizon else ()
                             active_recs.append((dep_id, s0, eligible_today[dep_id][0], c_specs, o_specs, f_days))
+                    elif not closes and v_mask == 0:
+                        # Accepted-only pair: piggyback for 0 extra slots on this non-plain target!
+                        pval = _proactive_value(dep_id, pk, cur, v_idx, n)
+                        ng = eligible_today[dep_id][1]
+                        acc_d0 = max(0.0, s0 - (_compute_st(ng, s0, eligible_today[dep_id][0], c_specs, ()) if ng < horizon else 0.0))
+                        if pval + acc_d0 > 0.0:
+                            piggy_members.append((dep_id, {pk: target_key}, pval + acc_d0, False))
                 elif v_mask == 0:
                     pval = _proactive_value(dep_id, pk, cur, v_idx, n)
                     if pval > 0.0:
@@ -847,17 +983,35 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             members = []
             if mu_nonzero:
                 for dep_id, s0, crit, c_specs, o_specs, f_days in active_recs:
-                    best_other = 0.0
-                    for u in f_days:
-                        val = _compute_st(u, s0, crit, c_specs, o_specs) - (mu[u] / day_counts[u])
-                        if val > best_other:
-                            best_other = val
-                    delta0 = s0 - best_other
+                    if f_prob > 0.0 and f_days:
+                        raw = [_compute_st(u, s0, crit, c_specs, o_specs) for u in f_days]
+                        t_last = f_days[-1]
+                        tail_gap = (t_last - f_days[-2]) if len(f_days) >= 2 else 7
+                        t_after = t_last + tail_gap
+                        nxt = _compute_st(t_after, s0, crit, c_specs, o_specs) if t_after <= end_k else 0.0
+                        best_other = 0.0
+                        se_first = 0.0
+                        for j in range(len(f_days) - 1, -1, -1):
+                            se = one_m_f * raw[j] + f_prob * nxt
+                            nxt = se
+                            if j == 0:
+                                se_first = se
+                            u = f_days[j]
+                            val = se - (mu[u] / day_counts[u])
+                            if val > best_other:
+                                best_other = val
+                        delta0 = (one_m_f * s0 + f_prob * se_first) - best_other
+                    else:
+                        best_other = 0.0
+                        for u in f_days:
+                            val = _compute_st(u, s0, crit, c_specs, o_specs) - (mu[u] / day_counts[u])
+                            if val > best_other:
+                                best_other = val
+                        delta0 = s0 - best_other
                     members.append((dep_id, {pk: target_key}, delta0 if delta0 > 0.0 else 0.0, True))
             else:
                 for dep_id, s0, crit, c_specs, o_specs, f_days in active_recs:
-                    best_other = _compute_st(f_days[0], s0, crit, c_specs, o_specs) if f_days else 0.0
-                    delta0 = s0 - best_other
+                    delta0 = _fail_delta0(dep_id, s0, crit, c_specs, o_specs, f_days, 1.0)
                     members.append((dep_id, {pk: target_key}, delta0 if delta0 > 0.0 else 0.0, True))
             members.extend(piggy_members)
             bundles.append([len(bundles), ((pk, target_key),), 0, members])
@@ -872,19 +1026,13 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
         if plain_cnt == 0 and np_sig:
             shared_multi_groups.setdefault(np_sig, []).append((dep_id, sol, s0, crit, c_specs, o_specs))
         else:
-            best_other = 0.0
             k_cost = plain_cnt + len(np_sig)
             if mu_nonzero:
-                for u in _allowed_days(dep_id, horizon):
-                    if u != 0:
-                        val = _compute_st(u, s0, crit, c_specs, o_specs) - k_cost * mu[u]
-                        if val > best_other:
-                            best_other = val
+                f_days = [u for u in _allowed_days(dep_id, horizon) if u != 0]
             else:
                 ng = eligible_today[dep_id][1]
-                if ng < horizon:
-                    best_other = _compute_st(ng, s0, crit, c_specs, o_specs)
-            delta0 = max(0.0, s0 - best_other)
+                f_days = (ng,) if ng < horizon else ()
+            delta0 = max(0.0, _fail_delta0(dep_id, s0, crit, c_specs, o_specs, f_days, float(k_cost)))
             bundles.append([len(bundles), np_sig, plain_cnt, [(dep_id, sol, delta0, True)]])
 
     for np_sig, recs in shared_multi_groups.items():
@@ -910,14 +1058,33 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
         members = []
         for dep_id, sol, s0, crit, c_specs, o_specs, f_days in prepared:
             if mu_nonzero:
-                best_other = 0.0
-                for u in f_days:
-                    val = _compute_st(u, s0, crit, c_specs, o_specs) - (k_sig * mu[u] / day_counts[u])
-                    if val > best_other:
-                        best_other = val
+                if f_prob > 0.0 and f_days:
+                    raw = [_compute_st(u, s0, crit, c_specs, o_specs) for u in f_days]
+                    t_last = f_days[-1]
+                    tail_gap = (t_last - f_days[-2]) if len(f_days) >= 2 else 7
+                    t_after = t_last + tail_gap
+                    nxt = _compute_st(t_after, s0, crit, c_specs, o_specs) if t_after <= end_k else 0.0
+                    best_other = 0.0
+                    se_first = 0.0
+                    for j in range(len(f_days) - 1, -1, -1):
+                        se = one_m_f * raw[j] + f_prob * nxt
+                        nxt = se
+                        if j == 0:
+                            se_first = se
+                        u = f_days[j]
+                        val = se - (k_sig * mu[u] / day_counts[u])
+                        if val > best_other:
+                            best_other = val
+                    delta0 = max(0.0, (one_m_f * s0 + f_prob * se_first) - best_other)
+                else:
+                    best_other = 0.0
+                    for u in f_days:
+                        val = _compute_st(u, s0, crit, c_specs, o_specs) - (k_sig * mu[u] / day_counts[u])
+                        if val > best_other:
+                            best_other = val
+                    delta0 = max(0.0, s0 - best_other)
             else:
-                best_other = _compute_st(f_days[0], s0, crit, c_specs, o_specs) if f_days else 0.0
-            delta0 = max(0.0, s0 - best_other)
+                delta0 = max(0.0, _fail_delta0(dep_id, s0, crit, c_specs, o_specs, f_days, 1.0))
             members.append((dep_id, sol, delta0, True))
         bundles.append([len(bundles), np_sig, 0, members])
 
@@ -1015,12 +1182,15 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             continue
 
         valid_members.sort(key=lambda m: m[0])
+        seen_commit: set[str] = set()
         for dep_id, s_dict, _, _ in valid_members:
             dplan = planned_by_dep.setdefault(dep_id, {})
-            if s_dict.keys() & dplan.keys():
-                continue
-            if dplan and not _compatible_with_dplan(dep_id, dplan, s_dict):
-                continue
+            if dep_id in seen_commit:
+                if s_dict.keys() & dplan.keys():
+                    continue
+                if dplan and not _compatible_with_dplan(dep_id, dplan, s_dict):
+                    continue
+            seen_commit.add(dep_id)
             m_cost = 0
             for spk, sv in s_dict.items():
                 if spk[0] == "plain" or (spk, sv) not in paid:
@@ -1035,11 +1205,17 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
                 out.append({"deployment_id": dep_id, "package": spk, "version": sv})
             slots_used += m_cost
 
-    # 9. Unconditional Stage 3 Rule 4 safety pass (reusing proved_unsat_comp to avoid redundant UNSAT calls).
+    # 9. Unconditional Stage 4 Rule 4 safety pass (ignoring accepted exposures; reusing proved_unsat_comp).
     if slots_used < slots:
         rem_exps = []
         seen_rem_sig: set[tuple] = set()
         for exp in exposures:
+            if exp.get("accepted_until") is not None:
+                continue
+            aid = exp["advisory_id"]
+            adv = advs.get(aid)
+            if adv is None:
+                continue
             did = exp["deployment_id"]
             if did not in eligible_today:
                 continue
@@ -1052,7 +1228,6 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
             cur = eligible_today[did][2].get(pk)
             if cur is None or bisect_right(vers, cur) >= len(vers):
                 continue
-            adv = advs[exp["advisory_id"]]
             rsig = (did, pk, tuple(adv["ranges"]))
             if rsig in seen_rem_sig:
                 continue
@@ -1064,7 +1239,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list[dict]:
                 w *= 10
             if day > exp["fix_by"]:
                 w *= 5
-            rem_exps.append((-w, did, exp["advisory_id"], pk, adv["ranges"]))
+            rem_exps.append((-w, did, aid, pk, adv["ranges"]))
         rem_exps.sort()
 
         step9_unsat: set[tuple] = set()
