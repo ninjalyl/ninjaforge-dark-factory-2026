@@ -11,6 +11,8 @@ from bisect import bisect_right
 
 import depsolve
 
+BIG = 10 ** 6
+
 
 def in_any(v, ranges):
     for lo, hi in ranges:
@@ -43,6 +45,7 @@ def make_plan(day: int, slots: int, fleet: dict) -> list:
     requires = fleet.get("requires", {})
     wd = day % 7
     cands = []
+    memo = {}
     for exp in fleet["exposures"]:
         did = exp["deployment_id"]
         dep = deps.get(did)
@@ -53,8 +56,12 @@ def make_plan(day: int, slots: int, fleet: dict) -> list:
         if cur is None:
             continue
         adv = advs[exp["advisory_id"]]
-        vers = releases.get(pk, [])
-        closing = [v for v in vers[bisect_right(vers, cur):] if not in_any(v, adv["ranges"])]
+        ck = (pk, cur, exp["advisory_id"])
+        closing = memo.get(ck)
+        if closing is None:
+            vers = releases.get(pk, [])
+            closing = memo[ck] = [v for v in vers[bisect_right(vers, cur):]
+                                  if not in_any(v, adv["ranges"])]
         if not closing:
             continue
         cands.append((-weight(dep["criticality"], adv, exp, day), did, exp["advisory_id"],
@@ -69,6 +76,8 @@ def make_plan(day: int, slots: int, fleet: dict) -> list:
     pk_ver = {}             # Package -> number of shared versions paid
     walk_fail = {}          # index -> (dep_ver, pk_ver, nslots) when it last failed
     set_fail = {}
+    perm_fail = {}          # index -> dep_ver when no closing set exists at any slot count
+    structural = set()
 
     def cost(pk, v):
         if pk[0] == "plain":
@@ -123,11 +132,33 @@ def make_plan(day: int, slots: int, fleet: dict) -> list:
             mine = planned.get(did, {})
             if pk in mine:
                 continue
-            st = (dep_ver.get(did, 0), len(paid))
+            dv = dep_ver.get(did, 0)
+            if perm_fail.get(i) == dv:
+                continue
+            st = (dv, len(paid))
             if set_fail.get(i) == st:
                 continue
-            s = depsolve.closing_set(deps[did]["packages"], releases, requires, ranges, pk,
-                                     dict(mine), set(paid), slots - state["nslots"])
+            left = slots - state["nslots"]
+            if left <= 0 and (pk[0] == "plain"
+                              or not any((pk, v) in paid for v in cands[i][4])):
+                # `pk` itself must move to a closing version; with no slot left that is only
+                # possible onto an already paid shared version.
+                set_fail[i] = st
+                continue
+            running = deps[did]["packages"]
+            ck = (did, pk, tuple(ranges), dv)
+            if ck in structural:
+                perm_fail[i] = dv
+                continue
+            # Unsatisfiable whatever the slots (e.g. a missing required package): such a
+            # failure only changes when this deployment's planned upgrades change.
+            if depsolve.closing_set(running, releases, requires, ranges, pk, dict(mine),
+                                    paid, BIG) is None:
+                structural.add(ck)
+                perm_fail[i] = dv
+                continue
+            s = depsolve.closing_set(running, releases, requires, ranges, pk,
+                                     dict(mine), paid, slots - state["nslots"])
             if s:
                 for p in sorted(s):
                     add(did, p, s[p])

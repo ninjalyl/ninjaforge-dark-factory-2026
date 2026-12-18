@@ -817,25 +817,24 @@ def valid_plan(st, fleet, day, slots, ups, deadline):
                 if time.monotonic() > deadline:
                     return None
                 if depsolve.closing_set(running, releases, requires, a["ranges"], pkg,
-                                        dict(mine), set(shared), slots - nslots):
+                                        dict(mine), shared, slots - nslots):
                     return None
     return out
 
 
 def compute_plan(st, day, slots):
+    """Planner result when it passes rules 3/4; otherwise the starting policy. The fleet is
+    built once and shared (both policies treat it as read-only). A valid planner result is
+    used even when the planner ran long: falling back would only add the reference's cost."""
     fleet = st.fleet()
     if _planner is not None:
         try:
-            t0 = time.monotonic()
             ups = _planner.make_plan(day, slots, fleet)
-            if time.monotonic() - t0 <= PLANNER_BUDGET:
-                got = valid_plan(st, st.fleet(), day, slots, ups,
-                                 time.monotonic() + VALIDATE_BUDGET)
-                if got is not None:
-                    return got
+            got = valid_plan(st, fleet, day, slots, ups, time.monotonic() + VALIDATE_BUDGET)
+            if got is not None:
+                return got
         except Exception:  # pylint: disable=broad-except
             pass
-        fleet = st.fleet()
     ups = reference_policy.make_plan(day, slots, fleet)
     out = []
     for u in ups:
