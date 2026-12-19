@@ -179,7 +179,7 @@ From a clone of this repository, with a checkout of the official harness at `<ha
 
 ```sh
 # Structure, mandates and room export
-PYTHONPATH=<harness-dir> python -m harness check --track exposure --repo .
+PYTHONPATH=<harness-dir> python -m harness check --track exposure .
 
 # Every stage folder in isolated containers (each should claim its own stage)
 PYTHONPATH=<harness-dir> python -m harness run --track exposure --repo . --all --mode isolated

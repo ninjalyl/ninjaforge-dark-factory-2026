@@ -71,7 +71,7 @@ Three of the six (the full list is in [`FACTORY.md` §8](FACTORY.md#8-known-limi
 With the official harness checked out at `<harness-dir>`, from the repository root:
 
 ```sh
-PYTHONPATH=<harness-dir> python -m harness check --track exposure --repo .
+PYTHONPATH=<harness-dir> python -m harness check --track exposure .
 PYTHONPATH=<harness-dir> python -m harness run --track exposure --repo . --all --mode isolated
 git show-ref --tags                                   # four stage-<N>-frozen tags
 for n in 1 2 3 4; do git diff --quiet "stage-$n-frozen" HEAD -- "stage-$n" && echo "stage-$n unchanged"; done
