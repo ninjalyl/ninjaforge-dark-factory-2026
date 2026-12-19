@@ -1,0 +1,50 @@
+{
+  "stage": 4,
+  "summary": {
+    "day": 19,
+    "open_exposures": 999,
+    "overdue": 3,
+    "exploited_open": 28,
+    "risk": 199338
+  },
+  "top50_count": 50,
+  "wren50_count": 50,
+  "unauth_no_data": true,
+  "bad_token_error_no_leak": true,
+  "error_hidden_after_login": true,
+  "summary_5_of_5_exact": true,
+  "rendered_row_count": 50,
+  "top50_rows_exact": true,
+  "desktop_dims": {
+    "scrollW": 1440,
+    "clientW": 1440
+  },
+  "desktop_zero_overflow": true,
+  "ecosystem_options": [
+    "",
+    "plain",
+    "wren",
+    "heron",
+    "crane"
+  ],
+  "ecosystem_all_5_present": true,
+  "filter_refresh_persisted": true,
+  "mobile_dims": {
+    "scrollW": 390,
+    "clientW": 390
+  },
+  "mobile_zero_overflow": true,
+  "outbound_requests": [],
+  "zero_outbound_requests": true,
+  "same_origin_requests": 11,
+  "console_errors_main": [],
+  "console_errors_bad_token_expected_401": [
+    "Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "Failed to load resource: the server responded with a status of 401 (Unauthorized)"
+  ],
+  "page_errors": [],
+  "zero_main_errors": true,
+  "passed_count": 11,
+  "total_checks": 11,
+  "all_passed": true
+}

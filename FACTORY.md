@@ -1,107 +1,194 @@
-# NinjaForge v3.4.1 — Software Factory Architecture & Operations Guide
+# NinjaForge v3.4.1 — Factory Architecture & Operations Guide
 
 | Field | Value |
 |---|---|
-| **Factory Name / Version** | NinjaForge v3.4.1 |
+| **Factory / version** | NinjaForge v3.4.1 |
 | **Track** | `exposure` |
-| **Highest Claimed Stage** | Stage 4 (`stage-1/` – `stage-4/`, all verified via `--mode isolated`) |
-| **Dispatch Mode** | Single BAND Room (`fa087312-40eb-45e6-ba92-4d9d087321e7`), One-Shot Neutral Dispatch (`User/text = 1`, zero human steering) |
-| **Room Delivery Wall-Clock** | `157m56s` dispatch-to-final-report (`2026-12-18T06:06:23Z` → `08:44:19Z`); `158m47s` first-to-last agent event (`06:05:45Z` → `08:44:33Z`) |
-| **Stage Freeze Commits** | S1 `2f95b76` (`stage-1-frozen`), S2 `dcc0c53` (`stage-2-frozen`), S3 `2098946` (`stage-3-frozen`), S4 `4d2924a` (`stage-4-frozen`) |
+| **Stage reached** | Stage 4 (`stage-1/` – `stage-4/`, each claiming its own stage under `harness run --mode isolated`) |
+| **Dispatch** | One Band room (`fa087312-40eb-45e6-ba92-4d9d087321e7`), single dispatch: 1 human message, 0 permission prompts |
+| **Room delivery wall-clock** | `157m56s` dispatch to final report (14:06:23 → 16:44:19 CST)[^time] |
+| **Stage freeze commits** | `stage-1-frozen` `2f95b76` · `stage-2-frozen` `dcc0c53` · `stage-3-frozen` `2098946` · `stage-4-frozen` `4d2924a` |
+
+[^time]: Two measurements from `room.json` (2026-12-18, CST = UTC+8). **`157m56s`**: the single human dispatch (`06:06:23Z`) to `@nf-lead`'s final report (`08:44:19Z`). **`158m47s`**: first to last event by any of the four seats (`06:05:45Z` → `08:44:33Z`); this window starts with the four join events, and excluding them it is `157m59s` (`06:06:34Z` → `08:44:33Z`).
+
+All paths in this document are relative to the repository root.
 
 ---
 
-## 1. Factory Philosophy: Dual-Layer Deterministic Base + Generic Mandates
+## 1. Factory philosophy: scripts for invariants, mandates for judgment
 
-NinjaForge separates **deterministic operational invariants** from **agent judgment**:
+NinjaForge separates **mechanical invariants** from **agent judgment**:
 
-1. **Layer 1 — Deterministic Scripts & Environment Guardrails:**
-   Mechanical operational invariants—full macOS `PATH`, isolated provider config homes (`~/.claude-factory`, `~/.gemini/antigravity-factory`), decoupled Claude request timeout (`API_TIMEOUT_MS=300000`) and SSE stream watchdog (`CLAUDE_STREAM_IDLE_TIMEOUT_MS=180000`, `CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS=120000`), unified `autoCompactWindow=400000`, per-seat Git author/committer identity, pre-dispatch seat connectivity and isolated public-kit hygiene (`preflight_band_seats.sh`), lossless multi-part spec handoff splitting (`send_parts.py`), stage carry-forward without nested `.git` gitlinks (`carry_forward.sh`), local frozen-stage `pre-commit` guard, mandate static linting (`precheck_mandates.py`), and fresh-clone isolated final verification (`final_verify.sh`)—are enforced deterministically outside prompts.
-2. **Layer 2 — Generic 41–42 Line Mandates (`lead.md` 41, `backend.md` 42, `module.md` 41, `examiner.md` 42):**
-   Every mandate states track-agnostic ownership boundaries, engineering goals, verbatim multi-part handoff delivery addressed to all target seats, strict stage-closeout sequencing (stop-work, Git-verified clean state, single-set immutable freeze tag before opening the next stage's specification), rejection caps (`≤ 3`), bidirectional failover authority, and autonomy red lines. All four mandates pass both official `harness check` and `precheck_mandates.py` with **0 findings**.
+1. **Layer 1 — scripts and environment (`scripts/`).** Everything that must be identical every run lives outside prompts: full macOS `PATH` for GUI-launched seats; isolated provider config homes (`~/.claude-factory`, `~/.gemini/antigravity-factory`); a Claude request timeout (`API_TIMEOUT_MS=300000`) and stream watchdog (`CLAUDE_STREAM_IDLE_TIMEOUT_MS=180000`, `CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS=120000`); `autoCompactWindow=400000`; per-seat Git author/committer identity (`scripts/seat_env_wrapper.sh`, `scripts/claude_seat_launcher.sh`); pre-dispatch seat connectivity and public-kit hygiene (`scripts/preflight_band_seats.sh`); lossless multi-part handoff splitting (`scripts/send_parts.py`); stage carry-forward without nested `.git` links (`scripts/carry_forward.sh`); mandate linting (`scripts/precheck_mandates.py`); state reset between runs (`scripts/reset_factory_state.sh`); and fresh-clone verification (`scripts/final_verify.sh`).
+2. **Layer 2 — four generic mandates (`mandates/`, 41–42 lines each).** Each states track-agnostic ownership, engineering goals, full-text multi-part handoffs addressed to every target seat, stage-closeout sequencing (stop work, check Git, set the freeze tag once, only then open the next specification), a cap of three rejections per candidate, failover authority and autonomy rules. They name no endpoint, field or error code. All four pass the official `harness check` and `scripts/precheck_mandates.py` with 0 findings.
 
----
-
-## 2. Four-Seat Topology & Ownership Boundaries
-
-| Seat (`@handle`) | Mandate File | Harness / Transport | Model & Effort | Provider | Distinct Git Identity | Core Ownership (Track-Agnostic) |
-|---|---|---|---|---|---|---|
-| **`lead`** (`@liu101662/nf-lead`) | [`mandates/lead.md`](./mandates/lead.md) (41 lines) | Claude Code (`claude-code-cli`, isolated `~/.claude-factory`) | `claude-fable-5-2` (`medium`) | Anthropic / Claude Code | `lead <lead@ninjaforge.local>` | Stage orchestration, roster verification, verbatim multi-part stage-spec kickoffs via `send_parts.py` addressed to all three seats, zero-overlap file partitioning, two-phase acceptance coordination, one-round spec dispute rulings, strict Git-verified stage freeze tagging & `carry_forward.sh`, and final summary report. Never writes product code or runs acceptance containers. |
-| **`backend`** (`@liu101662/nf-backend`) | [`mandates/backend.md`](./mandates/backend.md) (42 lines) | Claude Code (`claude-code-cli`, isolated `~/.claude-factory`) | `claude-opus-5-5` (`high`) | Anthropic / Claude Code | `backend <backend@ninjaforge.local>` | Single-owner core service implementation per stage: HTTP/state machine, exact identifier scoping & conflict checks, crash-safe persistence, bounded online request cost at stated maximum scale, state preservation on rejected requests, silent verdict-wait discipline, and offline-buildable `Dockerfile` / `RUN.md`. |
-| **`module`** (`@liu101662/nf-module`) | [`mandates/module.md`](./mandates/module.md) (41 lines) | Antigravity (`acp`) | `gemini-4-neon-high` (`high`) | Antigravity | `module <module@ninjaforge.local>` | Parallel zero-overlap deliverables integrated via explicit contracts: offline light-theme browser UI verified on desktop and narrow viewports, separable decision-logic modules, and measured quantitative improvement loops benchmarked across input sizes, shapes, and random seeds. |
-| **`examiner`** (`@liu101662/nf-examiner`) | [`mandates/examiner.md`](./mandates/examiner.md) (42 lines) | Antigravity (`acp`) | `gemini-4-neon-high` (`high`) | Antigravity | `examiner <examiner@ninjaforge.local>` | Independent black-box QA from the pasted specification alone. Exports exact revisions via `git archive <commit>`, writes out-of-tree acceptance + fault-injection + cold-start max-scale stress checks under container resource limits, audits offline UI functionality and visual clarity, runs official `harness run --mode isolated` serially, and issues spec-cited `PASS`/`FAIL` verdicts. |
+`scripts/` is a copy of the helper scripts added after the run, for readers. During the run the seats called identical copies under `/tmp/exposure-public-kit/helpers/` (see §7). For publication, the account-specific defaults in `scripts/preflight_band_seats.sh` and `scripts/switch_backend_runtime.sh` were replaced by the `BAND_OWNER` / `FACTORY_ROOT` environment variables. The two per-seat symlinks were replaced by a `--seat-role=<role>` argument to `scripts/claude_seat_launcher.sh`. Behaviour is otherwise unchanged.
 
 ---
 
-## 3. Two-Phase Pipeline Acceptance & Failure Recovery in This Run
+## 2. Four-seat topology and ownership
 
-1. **Verbatim Multi-Part Kickoffs Delivered to All Seats:** At every stage boundary (19 total parts across Stages 1–4: 6 + 5 + 4 + 4), `@nf-lead` pasted 100% of the stage specification verbatim with all three implementation/QA seats mentioned on every part (`19/19` delivered and `processed` by all three seats).
-2. **Strict Stage-Gate Sequencing & Zero Tag Moves:** Every subsequent stage specification was opened strictly after `@nf-examiner` issued final `PASS` on the exact freeze commit and `@nf-lead` verified zero uncommitted edits and set `stage-<N>-frozen` once (0 `git tag -f` / tag moves; 0 bytes diff between `stage-{1..4}-frozen` and `HEAD`).
-3. **Real Defect & Closeout Discipline Demonstrated in This Run:**
-   - **Stage 3 (`10eab1c` → `2098946`, plus `8d80eda`):** `@nf-examiner` independently rejected `10eab1c` (cycle 1/3) because `POST /plans {"day":0,"slots":1000}` exceeded the 1.0 s budget at maximum data volume. `@nf-backend` shipped bounded plan-latency fix `2098946`, which passed full `@nf-examiner` verification. When a concurrent unverified module optimization commit (`17cf3e2`) landed near the Stage 3 deadline, `@nf-lead` strictly followed closeout discipline by reverting `17cf3e2` in `8d80eda` so `stage-3/` matched the verified `stage-3-frozen` (`2098946`) commit byte-for-byte, and `@nf-module` cleanly re-landed the optimization in `stage-4/` (`e8c5c96`).
-   - **Stage 4 One-Round Spec Ruling:** When `@nf-backend` (`f25aeb0`) and `@nf-examiner`'s Stage 3→4 upgrade probe disagreed on the duplicate-advisory `409` error code, `@nf-lead` issued a single-round spec-cited ruling (`already_exists` per Stage 1 §7) in 15 seconds, and `@nf-examiner` updated the probe (`3bd6ca8`) cleanly.
+| Seat | Mandate | Harness / transport | Model (effort) | Git identity | Owns |
+|---|---|---|---|---|---|
+| `@nf-lead` | `mandates/lead.md` (41 lines) | Claude Code (`claude-code-cli`) | `claude-fable-5-2` (`medium`) | `lead <lead@ninjaforge.local>` | Roster check; full-text stage kickoffs via `send_parts.py` addressed to all three working seats; non-overlapping file split; two-phase acceptance; one-round specification rulings; Git-checked freeze tags and `carry_forward.sh`; final report. Writes no product code and runs no acceptance containers. |
+| `@nf-backend` | `mandates/backend.md` (42 lines) | Claude Code (`claude-code-cli`) | `claude-opus-5-5` (`high`) | `backend <backend@ninjaforge.local>` | The core service each stage: HTTP and state, identifier scoping and conflict checks, crash-safe persistence, bounded request cost at the stated maximum scale, unchanged state on rejected requests, offline-buildable `Dockerfile` / `RUN.md`. |
+| `@nf-module` | `mandates/module.md` (41 lines) | Antigravity (`acp`) | `gemini-4-neon-high` (`high`) | `module <module@ninjaforge.local>` | Parallel, non-overlapping deliverables behind explicit contracts: the offline browser UI (checked on desktop and narrow viewports), separable decision logic, and measured improvement loops across sizes, shapes and seeds. |
+| `@nf-examiner` | `mandates/examiner.md` (42 lines) | Antigravity (`acp`) | `gemini-4-neon-high` (`high`) | `examiner <examiner@ninjaforge.local>` | Independent black-box checks from the pasted specification alone: exports exact commits with `git archive`, writes out-of-tree acceptance, fault-injection and maximum-scale stress checks under container limits, audits the offline UI, runs the official harness serially, issues `PASS` / `FAIL` with the clause cited. |
+
+`examiner-checks/` holds `@nf-examiner`'s acceptance suites — **the band's own tests, not the graded suite.**
 
 ---
 
-## 4. Measured Time, Token Spend & Non-`usage.json` Seat Transparency
+## 3. What happened in this run
 
-### 4.1 Automated `usage.json` Summary (Claude Code Seats: `lead` + `backend`)
+**Room setup.** The four join events (14:05:45–14:05:58 CST) come 25–38 seconds before the dispatch: the operator created the room and its roster before sending the one human message, and `@nf-lead` checked that all seats were present at 14:06:35.
 
-Generated via `PYTHONPATH=upstream/starfield-buildathon-2026 .venv/bin/python -m harness usage --home ~/.claude-factory --out usage.json /Users/lyl/Developer/dark-factory-runs/exposure-c2-run-1`:
+**Handoffs.** At every stage boundary `@nf-lead` pasted the complete stage specification plus a task card as numbered parts — 19 parts in total (6 + 5 + 4 + 4) — each addressed by handle to `@nf-backend`, `@nf-module` and `@nf-examiner`; the room log shows every part processed by all three.
 
-| Seat | Harness | Model (`mandates/*.md`) | Sessions | Input | Cache Write | Cache Read | Output | Catalog Est. USD (`usage.py`) | `model_flags` |
-|---|---|---|---:|---:|---:|---:|---:|---:|---|
-| `lead` | Claude Code | `claude-fable-5-2` (`medium`) | 1 | 212 | 204,375 | 10,640,925 | 40,122 | $5.78 | none |
-| `backend` | Claude Code | `claude-opus-5-5` (`high`) | 1 | 520 | 434,742 | 40,594,921 | 213,087 | $14.56 | none |
-| **Total in `usage.json`** | — | — | **2** | **732** | **639,117** | **51,235,846** | **253,209** | **$20.34** | **clean** |
+**Freezes.** Each next specification was opened only after `@nf-examiner` posted `PASS` on the exact freeze commit and `@nf-lead` confirmed in Git that the stage folder had no uncommitted edits and no later commit; each `stage-<N>-frozen` tag was set once (0 `git tag -f`), and every stage folder at `HEAD` is byte-identical to its tag.
 
-*Provider rate-limit telemetry (`cchost.ai` headers, pre-run `14:03 CST` → post-run `16:53 CST`): 5h window `6% → 23%` (`+17%`), 7d window `9% → 12%` (`+3%`).*
+**Stage 3 (`10eab1c` → `2098946`; `17cf3e2` reverted in `8d80eda`).** The base `313cdcd` passed phase-one acceptance at 15:22:01 CST with the maximum-volume stress test deferred to the freeze candidate. At 15:46:19 `@nf-examiner` rejected candidate `10eab1c` (cycle 1/3): at the specification's maximum data volume a 1,000-slot plan request exceeded the 1 s limit. A re-run at 15:50:34 showed the already-passed base had the same defect. At 15:46:45 `@nf-lead` extended the stage to 16:06 on time borrowed from Stage 4 and assigned one fix to each implementer. `@nf-backend` committed `2098946` at 15:49:20: an over-budget planner result was being discarded and the slow fallback ran on top of it. `@nf-lead` named it the freeze candidate at 15:49:51 and told `@nf-module` to stop; that message was still queued when `@nf-module` committed its assigned fix `17cf3e2` at 15:52:25. `@nf-lead` then switched the candidate to `17cf3e2` (15:53:15), but `@nf-examiner` was mid-run on `2098946` and posted `PASS` on it at 15:59:55 (11/11, worst plan 0.398 s) before seeing the switch. With six minutes left, `@nf-lead` froze the only verified commit: `git revert 17cf3e2` (`8d80eda`), tag `stage-3-frozen` on `2098946`, and only then opened Stage 4. `@nf-module` re-landed the change in `stage-4/` (`e8c5c96`). Cost: 54m53s against a 50m budget, and one lead ruling reversed.
 
-### 4.2 Non-`usage.json` Seat Accounting (Antigravity ACP Seats: `module` + `examiner`)
+**Stage 4 test-vs-spec ruling (`3bd6ca8`).** Review ran in both directions. After `@nf-backend` committed `f25aeb0` (16:19:02), it reported at 16:23:25 that one assertion in `@nf-examiner`'s Stage 3→4 upgrade probe expected a duplicate-advisory `409` error code that the specification does not use. At 16:23:40 `@nf-lead` quoted Stage 1 §7 and ruled that the service was right and the test was wrong. `@nf-examiner` changed one line of its test (`3bd6ca8`, 16:28:43), and the baseline passed at 16:29:36. No product code changed, and this is not counted as a product defect caught. Final acceptance `PASS` on `4d2924a` came at 16:43:46 (11/11, worst plan 0.284 s).
 
-Recorded from local Antigravity telemetry (`http://127.0.0.1:18672/usage`, Google AI Ultra) before dispatch (`14:03 CST`) and immediately after Stage 4 freeze (`16:53 CST`):
+---
 
-| Seat | Harness / Provider | Model (`mandates/*.md`) | Room Messages (`text` / `tool_call`) | Quota Pool | Pre-Run (`7d`) | Post-Run (`5h` / `7d`) | Run Delta (`7d`) | Billing Note |
-|---|---|---|---|---|---:|---:|---:|---|
-| `module` | Antigravity ACP | `gemini-4-neon-high` (`high`) | 10 / 468 | Gemini Models | `82.42%` | `31.47%` / `89.63%` | `+7.21%` | Shared Gemini pool with `examiner` (hosted subscription) |
-| `examiner` | Antigravity ACP | `gemini-4-neon-high` (`high`) | 10 / 438 | Gemini Models | *(shared above)* | *(shared above)* | *(combined above)* | Shared Gemini pool with `module` (hosted subscription) |
+## 4. Cost and time
 
-*Antigravity `Claude and GPT models` hot-standby pool remained untouched (`5h: 0.0% → 0.0%`, `7d: 50.0% → 50.0%`).*
+### 4.1 `usage.json` — the two Claude seats
 
-### 4.3 Per-Stage Delivery Time & Commit Traceability
+Generated after the run with the official harness: `PYTHONPATH=<harness-dir> python -m harness usage --home ~/.claude-factory --out usage.json "$PWD"` (run from the repository root)
 
-| Stage | Freeze Tag & Commit | Stage Wall-Clock (Budget) | Official Isolated Harness | Black-Box & Verification Notes |
+| Seat | Model | Sessions | Input | Cache write | Cache read | Output | List-price estimate |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `lead` | `claude-fable-5-2` (`medium`) | 1 | 212 | 204,375 | 10,640,925 | 40,122 | $5.78 |
+| `backend` | `claude-opus-5-5` (`high`) | 1 | 520 | 434,742 | 40,594,921 | 213,087 | $14.56 |
+| **Total** | — | **2** | **732** | **639,117** | **51,235,846** | **253,209** | **$20.34** (two Claude seats only — Lead $5.78 + Backend $14.56) |
+
+### 4.2 The two Gemini seats (not in `usage.json`)
+
+`@nf-module` and `@nf-examiner` run in Antigravity under a Google AI Ultra flat monthly subscription, so they have no per-token bill. The table gives their active time in the room (first non-join event to last event, from `room.json`) and the change in the shared weekly Gemini quota. The quota was read from local Antigravity telemetry at 14:03 and 16:53 CST.
+
+| Seat | Model | Active in room (CST) | Active time | Room texts / tool calls | Weekly Gemini quota |
+|---|---|---|---:|---|---|
+| `module` | `gemini-4-neon-high` | 14:08:20 → 16:44:19 | `155m59s` | 10 / 468 | shared pool: `82.42%` → `89.63%` (**`+7.21%`**) for both seats |
+| `examiner` | `gemini-4-neon-high` | 14:08:16 → 16:44:33 | `156m17s` | 10 / 438 | (same shared pool) |
+
+The Antigravity pool for other model families was not used (unchanged at both readings).
+
+### 4.3 Per-stage time and results
+
+| Stage | Freeze tag / commit | Wall-clock (budget) | Official isolated harness | Band's own checks |
 |---|---|---:|---|---|
-| `stage-1/` | `stage-1-frozen` (`2f95b76`) | `31m51s` (`30m`) | `claims stage 1` (S1 8/8, probe S2 fail, 0 overshoot) | 16 black-box checks + SIGKILL persistence + 50-way concurrency + dual-priced planner |
-| `stage-2/` | `stage-2-frozen` (`dcc0c53`) | `27m11s` (`30m`) | `claims stage 2` (S1 8/8 + S2 12/12 + S1→2 import, probe S3 fail) | 14 black-box checks + offline Playwright desktop/mobile UI + ecosystem shared-slot planner |
-| `stage-3/` | `stage-3-frozen` (`2098946`) | `54m53s` (`50m`) | `claims stage 3` (S1–S3 pass + S2→3 import, probe S4 fail) | 11 black-box checks + 1 max-volume plan-latency rejection caught & fixed + clean revert of late `17cf3e2` |
-| `stage-4/` | `stage-4-frozen` (`4d2924a`) | `43m48s` (`55m`) | `claims stage 4` (S1–S4 pass + S3→4 import, highest contiguous 4) | 11 black-box checks + cold-start max-volume stress (`0.28s` worst plan) + accepted-risk/late-exploit planner |
+| `stage-1/` | `stage-1-frozen` `2f95b76` | `31m51s` (`30m`) | claims stage 1 | 16 black-box checks, SIGKILL persistence, 50-way concurrency |
+| `stage-2/` | `stage-2-frozen` `dcc0c53` | `27m11s` (`30m`) | claims stage 2 | 14 black-box checks, offline Playwright desktop and mobile UI |
+| `stage-3/` | `stage-3-frozen` `2098946` | `54m53s` (`50m`) | claims stage 3 | 11 black-box checks; one maximum-volume rejection caught and fixed (§3) |
+| `stage-4/` | `stage-4-frozen` `4d2924a` | `43m48s` (`55m`) | claims stage 4 | 11 black-box checks; cold-start maximum-volume stress, worst plan `0.284s` |
 
-### 4.4 Per-Seat Git Contribution Balance (Non-Setup Commits: 27)
+Stage times run from one stage opening (dispatch, or the previous freeze) to its own freeze tag. The shipped sample checks cover only about 3% / 9% / 8% / 6% of each stage's graded suite.
 
-- `examiner <examiner@ninjaforge.local>`: 9 commits (`33.3%`, `+6,075 / -43`)
-- `module <module@ninjaforge.local>`: 8 commits (`29.6%`, `+7,183 / -852`)
-- `backend <backend@ninjaforge.local>`: 6 commits (`22.2%`, `+2,643 / -516`)
-- `lead <lead@ninjaforge.local>`: 4 commits (`14.8%`, `carry_forward` copies & 1 strict closeout `git revert`; 0 direct product code)
+### 4.4 Work distribution (27 non-setup commits)
 
----
-
-## 5. Known Limits
-
-- Public harness suites cover only sample behaviors and do not replace independent held-out evaluation across unseen seeds and long horizons.
-- In Stage 4, `@nf-lead` noted that the planner's margin over the specification starting policy on the `standard` and `staggered` profiles was modest (~7%) in the examiner's in-run sample checks; full 22-seed offline blind evaluation is tracked externally.
-- Examiner test suites are committed under `examiner-checks/` outside `stage-1..4/`.
+| Seat | Commits | Lines added / removed |
+|---|---:|---:|
+| `examiner` | 9 | `+6,075 / −43` (acceptance suites in `examiner-checks/`) |
+| `module` | 8 | `+7,183 / −852` |
+| `backend` | 6 | `+2,643 / −516` |
+| `lead` | 4 | three `carry_forward.sh` copies and one `git revert`; no hand-written product code |
 
 ---
 
-## 6. Reproducing & Verifying This Submission
+## 5. Design choices and trade-offs
 
-1. Run official structural, mandate, and isolated container verification on a fresh clone:
-   ```sh
-   scripts/final_verify.sh \
-     --repo /Users/lyl/Developer/dark-factory-runs/exposure-c2-run-1 \
-     --harness-dir upstream/starfield-buildathon-2026 \
-     --track exposure \
-     --claude-home "$HOME/.claude-factory"
-   ```
-2. Follow each `stage-<N>/RUN.md` to build and run each stage offline with zero network dependencies.
+1. **Full-text handoffs, not pointers.** Each stage kickoff pastes the whole specification as numbered parts addressed to every working seat, so no seat depends on room history or on reading a file at the right moment. *Cost:* more tokens and room messages per stage (19 parts across the run), and the lead spends turns splitting and sending.
+2. **Two-phase acceptance.** `@nf-examiner` gives a fast phase-one `PASS` on the base so parallel work can build on it, and the full maximum-volume stress test runs only on the freeze candidate. *Cost:* in Stage 3 the base `313cdcd` carried the 1,000-slot timeout until the candidate was stress-tested, which forced late rework and a stage overrun (§3).
+3. **Freeze only what was verified.** The freeze tag goes only on a commit that has an examiner `PASS`; anything later in the stage folder is reverted, not tagged. *Cost:* `17cf3e2` was reverted in Stage 3 and re-landed in Stage 4 as `e8c5c96`, so its benefit arrived one stage late.
+
+---
+
+## 6. What we tried that failed
+
+Lessons from earlier rehearsal runs of this factory that shaped v3.4.1:
+
+1. **Handing off a path instead of the text.** Early kickoffs pointed seats at the specification file. Seats read it at different times and some leaned on room history, so the dispatch now requires the full text in numbered parts (`send_parts.py`).
+2. **No request timeout.** A Claude seat on a half-open stream once sat silent for about 13 minutes and later for about 77 minutes, which stalled the whole room. Fix: `API_TIMEOUT_MS` and a stream idle / first-byte watchdog in `seat_env_wrapper.sh`.
+3. **Closeout without a deadline.** Stop-work orders waited on replies while late commits kept arriving, and one rehearsal needed three reverts. Fix: the lead posts one stop-work order, waits no more than two minutes, then decides from Git alone.
+4. **Default context window.** With the default compaction window, long stages forced mid-stage compactions that dropped working state. Raising it to `autoCompactWindow=400000` cut how often this happens, but not to zero: one compaction in Stage 4 of this run still cost a seat its kit path (§8, item 3).
+5. **Unbounded early tuning.** A rehearsal spent extra time tuning the Stage 1 policy and overran that stage. The mandates now cap improvement loops at the stage deadline.
+
+---
+
+## 7. Standing up this factory
+
+**Seats in Band Desktop** (one parked runtime template per seat; `scripts/switch_backend_runtime.sh` shows the exact `band runtime template set` calls):
+
+| Seat | Transport | Spawn command | Permission mode |
+|---|---|---|---|
+| `nf-lead`, `nf-backend` | `claude-code-cli` | `scripts/claude_seat_launcher.sh --seat-role=<role>` (runs `claude` through `seat_env_wrapper.sh` with `CLAUDE_CONFIG_DIR=~/.claude-factory`), `--claude-context-mode local_config --claude-strict-mcp-config`, `--runtime-model <model> --runtime-effort <effort>` | `bypassPermissions` |
+| `nf-module`, `nf-examiner` | `acp` | `scripts/seat_env_wrapper.sh --git-name=<role> --git-email=<role>@ninjaforge.local <agy> acp --stdio --dangerously-skip-permissions --include-default-customizations=false --app-data-dir=antigravity-factory --add-dir=<scripts> --add-dir=/tmp/exposure-public-kit`, `--acp-options '{"thought_level":"high"}'` | `--runtime-approval approve-all` |
+
+- **Working directory:** every seat's `--spawn-cwd` is the directory that holds the result repository; the dispatch names the repository and tells seats to work only there and in the public kit.
+- **Why bypass permissions:** the run is unattended. A single permission prompt would stop a seat until a human answered, and that would break the one-message rule. The boundary is set by the dispatch's directory rules, the isolated config homes and the explicit `--add-dir` list, not by prompts. This run had 0 permission prompts.
+- **Isolated public kit (`/tmp/exposure-public-kit`).** Built before the run from the official kickoff manifest. It holds only the Exposure track: `challenges/exposure/spec/stage-1..4.md`, `challenges/exposure/test/` (simulators and sample tests), `scaffold/` and `harness/`. `harness/vocabulary` and every other track are removed so no seat can read graded vocabulary or another track. The kit has 0 symlinks. `helpers/` holds the copies of `carry_forward.sh` and `send_parts.py` the seats called, plus a `harness-python` wrapper. The seats never had access to the upstream challenge repository; `scripts/preflight_band_seats.sh --require-public-kit` enforces this before dispatch.
+- **Clearing memory before a run:** `scripts/reset_factory_state.sh --run-root <empty-result-repo> --archive-existing` moves earlier results out of seat reach and clears isolated Claude project memory (`<claude-home>/projects/*/memory/`) and Antigravity working state (`~/.gemini/antigravity-factory`). It keeps auth files and refuses to touch the personal `~/.claude` or `~/.gemini/antigravity-cli`.
+- **Preflight:** `BAND_OWNER=<band-owner> scripts/preflight_band_seats.sh --reclaim --require-public-kit /tmp/exposure-public-kit` must print `PREFLIGHT_BAND_SEATS=OK`; `python3 scripts/precheck_mandates.py mandates/` must report 0 findings.
+
+**Single dispatch template** (the only human message; replace `<…>`; it states seats, paths, rules and budget, and chooses no design):
+
+```text
+@<lead-seat> You are the lead seat for our factory. Build all four stages of the `<track>` track in order,
+coordinating the other seats and keeping every stage in its own complete, buildable folder.
+
+Band roster (use only these four seats; verify presence before the first handoff):
+- Lead: @<lead-seat> (read `<repo>/mandates/lead.md`)
+- Backend: @<backend-seat> (read `<repo>/mandates/backend.md`)
+- Module: @<module-seat> (read `<repo>/mandates/module.md`)
+- Examiner: @<examiner-seat> (read `<repo>/mandates/examiner.md`)
+
+Workspace: result repository `<repo>` with `stage-1/` .. `stage-4/`; public kit `<kit>` (specifications under
+`<kit>/challenges/<track>/spec/`, tests under `<kit>/challenges/<track>/test/`, scaffold under `<kit>/scaffold/`).
+Work only inside `<repo>` and `<kit>`. Helpers: `<kit>/helpers/carry_forward.sh`, `<kit>/helpers/send_parts.py`.
+Official check (one at a time): `<kit>/helpers/harness-python -m harness run --track <track> --repo <repo> --stage <N> --mode isolated`.
+
+Rules: build each stage from its own specification, carrying the previous folder forward; paste the complete stage
+specification into each kickoff as numbered parts addressed to every target seat; open a later specification only
+after the examiner's PASS on the exact final commit, a clean Git state and a freeze tag `stage-<N>-frozen` set once;
+never change an earlier stage folder afterwards; every folder builds and runs offline with its own Dockerfile and RUN.md.
+
+Budget: <total> minutes (Stage 1 <m>, Stage 2 <m>, Stage 3 <m>, Stage 4 <m>).
+This is the only human input. Never ask the human anything or wait for a reply. When all stages are frozen (or if
+blocked), post a final report: freeze commits and tags, official isolated results, per-stage time, known limits.
+```
+
+---
+
+## 8. Known limits
+
+1. Stage 1 (`31m51s / 30m`) and Stage 3 (`54m53s / 50m`) ran over their stage budgets (total run still finished inside 165m at `157m56s`).
+2. Stage 3 phase-one baseline `PASS` deferred full-scale stress testing, so the base commit `313cdcd` carried the same 1,000-slot timeout defect until final-candidate verification caught it.
+3. In Stage 4 after context compaction, `@nf-backend` lost the kit path, ran `find / -name "stage-4.md"` (timed out after 2m with no output) and grepped its own session log 9 times — violating the dispatch's directory boundary for ~5 minutes with zero external information inflow.
+4. In Stage 3 `@nf-lead` reversed its freeze-candidate ruling once (`2098946` → `17cf3e2` → `2098946` after `@nf-examiner` completed verification on `2098946` before processing the switch).
+5. Stage 4 planner improvements on the in-room `standard` / `staggered` samples were modest (~7% over the reference policy).
+6. The 22-quarter held-out evaluation and browser UI checks (`evidence/held-out-eval/`) are post-run operator self-estimates, not the judges' hidden evaluation or score.
+
+---
+
+## 9. Reproducing and verifying
+
+From a clone of this repository, with a checkout of the official harness at `<harness-dir>`:
+
+```sh
+# Structure, mandates and room export
+PYTHONPATH=<harness-dir> python -m harness check --track exposure --repo .
+
+# Every stage folder in isolated containers (each should claim its own stage)
+PYTHONPATH=<harness-dir> python -m harness run --track exposure --repo . --all --mode isolated
+
+# All of the above plus usage and tag checks on a fresh clone
+scripts/final_verify.sh --repo . --harness-dir <harness-dir> --track exposure --claude-home ~/.claude-factory
+
+# Mandate lint
+python3 scripts/precheck_mandates.py mandates/
+```
+
+Each `stage-<N>/RUN.md` builds and runs that stage offline. `evidence/held-out-eval/README.md` explains how to re-run the self-estimated held-out evaluation.

@@ -1,0 +1,55 @@
+{
+  "note": "Self-estimated held-out evaluation, run by the operator after the room closed. Not the judges' score: uncapped, unscaled, 22 quarters chosen by the operator.",
+  "method": {
+    "quarters": 22,
+    "seeds": "7101-7104, 7201-7204, 7301-7306, 7401-7408 (none appear in this repository)",
+    "stage_weights": {
+      "1": 0.1,
+      "2": 0.2,
+      "3": 0.3,
+      "4": 0.4
+    },
+    "quarter_score": "100 * clamp((start_loss - loss) / start_loss, 0, 1); 0 if audit fails",
+    "denominator": "baseline_inrepo.json (each stage with planner.py removed, falling back to its reference_policy.py)",
+    "per_request_limit_seconds": 1.0,
+    "container_limits": "--cpus 2 --memory 3g, docker network --internal, docker build --network=none",
+    "runner_image": "df-harness-runner:latest"
+  },
+  "result": {
+    "weighted": 66.7,
+    "per_stage": {
+      "1": {
+        "pass": 4,
+        "total": 4,
+        "avg": 54.27,
+        "max_lat": 0.1702,
+        "calls": 25241
+      },
+      "2": {
+        "pass": 4,
+        "total": 4,
+        "avg": 54.4,
+        "max_lat": 0.29,
+        "calls": 31782
+      },
+      "3": {
+        "pass": 6,
+        "total": 6,
+        "avg": 75.05,
+        "max_lat": 0.2574,
+        "calls": 105428
+      },
+      "4": {
+        "pass": 8,
+        "total": 8,
+        "avg": 69.7,
+        "max_lat": 0.2864,
+        "calls": 166977
+      }
+    },
+    "total_pass": 22,
+    "total_quarters": 22,
+    "total_calls": 329428,
+    "max_lat": 0.29
+  }
+}
